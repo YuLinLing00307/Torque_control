@@ -1,0 +1,29 @@
+# Keil 编译产物
+Objects/
+Listings/
+MDK-ARM/Torque_control/
+MDK-ARM/*.log
+MDK-ARM/*.lst
+*.o
+*.d
+*.crf
+*.axf
+*.map
+*.hex
+*.lnp
+*.sct
+*.dep
+*.uvguix.*
+*.uvoptx
+
+# 不公开：企业资料 / 他人论文 / 打包程序 / 本地笔记
+电机上位机源码/
+论文/
+资料/
+报告/
+电机驱动实现/*.xlsx
+.workbuddy/
+
+# 系统
+Thumbs.db
+.DS_Store
