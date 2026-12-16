@@ -49,8 +49,8 @@
 #define SW_STATE_ENABLED        0x0027u     /* Operation enabled */
 #define SW_MASK_FAULT           0x004Fu
 #define SW_STATE_FAULT          0x0008u
-#define SW_BIT_SETPOINT_ACK     0x1000u     /* bit12：1 = 上一点还在处理，可覆盖 */
-#define SW_BIT_FOLLOWING_ERR    0x2000u     /* bit7：跟随误差超限 */
+#define SW_BIT_SETPOINT_ACK     0x1000u     /* bit12：设定点应答（与 bit4 握手，驱动器已接受新点） */
+#define SW_BIT_FOLLOWING_ERR    0x2000u     /* bit13：跟随误差超限 */
 
 /* ================ 四、CiA402 伺服对象（日常最常用） ================ */
 #define OD_CONTROLWORD          0x6040u     /* u16  rw   控制字 */
@@ -67,7 +67,7 @@
 #define OD_ERROR_CODE           0x603Fu     /* u16  ro   故障码 */
 #define OD_SUPPORTED_MODES      0x6502u     /* u32  ro   支持的模式位图 */
 
-/* 轮廓参数：PP 换点的速度上限由 0x6083 × 换点周期 决定 */
+/* 轮廓参数：PP 换点的速度/加减速，PV 下 0x6083/84 是速度指令爬升率 */
 #define OD_PROFILE_VELOCITY     0x6081u     /* u32  rw   轮廓速度 counts/s */
 #define OD_MAX_PROFILE_VEL      0x607Fu     /* u32  rw   最大轮廓速度，会钳制 0x6081 */
 #define OD_PROFILE_ACCEL        0x6083u     /* u32  rw   轮廓加速度 */
@@ -136,7 +136,7 @@
 /* ================ 九、力矩换算基准（企业文档补充） ================ */
 #define OD_RATED_TORQUE         0x6076u     /* u32  rw   额定力矩 mNm  ← ‰ 的换算基准 */
 #define OD_RATED_CURRENT        0x6075u     /* u32  rw   额定电流 mA */
-#define OD_MAX_TORQUE           0x6072u     /* u16  rw   最大力矩 ‰，默认 2000 */
+#define OD_MAX_TORQUE           0x6072u     /* u16  rw   最大力矩 ‰额定；本项目启动写 ADM_MAX_TORQUE_PERMIL=1000 */
 #define OD_TORQUE_LIMIT_POS     0x60E0u     /* u16  rw   正向力矩限幅 ‰，默认 0 */
 #define OD_TORQUE_LIMIT_NEG     0x60E1u     /* u16  rw   负向力矩限幅 ‰，默认 0 */
 #define OD_MAX_CURRENT          0x6073u     /* u16  rw   最大电流 ‰，默认 2000 */

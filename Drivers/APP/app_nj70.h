@@ -6,7 +6,7 @@
 #include "com_filter.h"
 
 #define MAX_TX_BUFFER_SIZE  50
-#define MAX_RX_BUFFER_SIZE  256    /* 主动上传：DMA 目标缓冲，够 36 帧 */
+#define MAX_RX_BUFFER_SIZE  256    /* 主动上传：DMA 目标缓冲，够 32 帧 */
 
 extern uint8_t tx_buffer[MAX_TX_BUFFER_SIZE];
 extern uint8_t rx_buffer[MAX_RX_BUFFER_SIZE];
@@ -18,7 +18,7 @@ extern float   torque_raw_after_comp;   /* 滤波前的外力矩 N.m，只做诊断（2026-11
 
 void App_NJ70_Task(void);
 uint8_t App_NJ70_WaitReady(uint32_t timeout_ms);   /* 等第一帧有效力矩，1=就绪 */
-void App_NJ70_ComReport(void);   /* RS485 通信健康度：帧长/帧头/校验/值域 坏帧率 */
+void App_NJ70_ComReport(void);   /* RS485 通信健康度：CRC 坏帧率 / 帧头重同步 / 环形溢出 */
 
 /* =====================================================================
  *  NJ70 单独诊断模式（2026-11-21）
@@ -47,12 +47,8 @@ void App_NJ70_ProbeTask(void);
 #endif
 
 extern uint32_t nj70_ok_cnt;
-extern uint32_t nj70_len_bad;
-extern uint32_t nj70_hdr_bad;
 extern uint32_t nj70_crc_bad;
-extern uint32_t nj70_range_bad;
 extern float    nj70_tq_pk;
-extern uint32_t nj70_step_lim;   /* 单帧跳变被限幅次数（冲击/毛刺） */
 extern uint32_t nj70_idle_evt;   /* Size=0 的空 IDLE 事件次数，不算坏帧 */
 
 #endif

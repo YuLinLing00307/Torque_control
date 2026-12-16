@@ -28,7 +28,7 @@
 #define TPDO_MAP_POSITION     0x60640020u   /* 0x6064 实际位置，32 位 */
 #define TPDO_MAP_CURRENT      0x60780010u   /* 0x6078 电流实际值，16 位，‰ 额定 */
 
-/* ---- 0x6064 读取节流周期：app_nj70 100 Hz 调这里，节流到 20 Hz ---- */
+/* ---- 0x6064 读取节流周期：app_nj70 每解一帧（1000 Hz）调这里，节流到 20 Hz ---- */
 #define DEV_POS_PERIOD_MS   50u
 
 /* =====================================================================
@@ -55,7 +55,8 @@ static volatile uint32_t s_emcy_cnt = 0;       /* EMCY 帧数，给故障打时间戳 */
 
 /* ---- TPDO1 位置 ----
  * 默认映射 {0x6041, 0x60FD, 0x6061} 里没有位置，运行期只能 SDO 轮询 0x6064。
- * 改成 {0x6041, 0x6064} 后位置每帧跟状态字一起上来，运行期一条 SDO 都不发。 */
+ * 改成 {0x6041, 0x6064} + 可选 0x6078 后位置/电流每帧跟状态字一起上来，
+ * 运行期一条 SDO 都不发。 */
 static uint8_t           s_tpdo_pos_layout = 0u;
 static volatile int32_t  s_tpdo_pos        = 0;
 static volatile uint32_t s_tpdo_pos_cnt    = 0u;
@@ -205,8 +206,8 @@ static void tpdo1_on_rx(const uint8_t *d, uint8_t dlc)
     {
         /* 位置布局：第 2..5 字节 = 0x6064（i32 小端）
          *            第 6..7 字节 = 0x6078 电流实际值（i16 小端，‰ 额定）
-         * 加 0x6078 是为了拿到 500 Hz 的“力”信号：NJ70 传感器只有 20 Hz + 3.8 Hz
-         * 低通，耳朵里的嗡嗡声（20~30 Hz 以上）在传感器数据里根本不存在。
+         * 加 0x6078 是为了拿到 500 Hz 的“力”信号：NJ70 力信号只到 19 Hz（一阶低通），
+         * 耳朵里的高频嗡嗡声在力通道里被滤掉了。
          * 论文 Table 3/4 判振动用的就是电机电流 getActualCurrent，靠这条对齐。 */
         if (dlc >= 6u)
         {
@@ -312,7 +313,7 @@ void Dev_Joint_Init(uint8_t node_id)
 
 uint8_t Dev_Joint_SdoRead(uint16_t index, uint8_t sub)
 {
-    /* 检查 + 占位必须原子：TIM3 中断(100 Hz) 和主循环都会调这里，
+    /* 检查 + 占位必须原子：TIM3 中断(500 Hz) 和主循环都会调这里，
      * 中间被插进来的话两个请求会共用同一套静态缓冲，拼出半帧垃圾值写进对象字典。 */
     __disable_irq();
     /* 必须要求 IDLE 而不是"只要不是 WAIT"。
@@ -377,7 +378,7 @@ JointSdoState Dev_Joint_SdoPoll(uint32_t *value)
     JointSdoState st;
 
     /* 读终态 + 清回 IDLE 必须原子。
-     * TIM3(100 Hz) 的写会在这里插进来：读到的还是 OK，清 IDLE 时把 ISR
+     * TIM3 中断的写会在这里插进来：读到的还是 OK，清 IDLE 时把 ISR
      * 刚占的 WAIT 一起覆盖掉，那条请求从此失联，而它的确认帧晚到时
      * 又会冲掉下一次读回的值。 */
     __disable_irq();
@@ -393,8 +394,8 @@ JointSdoState Dev_Joint_SdoPoll(uint32_t *value)
 }
 
 /* 强制把 SDO 通道打回 IDLE。
- * 用途只有一个：TIM3 刚被关掉时，很可能有一条 ISR 发出的 0x607A 写
- * 还挂在 WAIT 上、永远不会有人应答。而 Dev_Joint_SdoRead 要求 state == IDLE
+ * 用途只有一个：停机或启动前，可能有上一条 SDO 请求还挂在 WAIT 上、
+ * 永远不会有人应答。而 Dev_Joint_SdoRead 要求 state == IDLE
  * 才肯发请求 —— 于是停机后所有诊断读会在 1 us 内全部返回失败，
  * 日志上写一片“读失败”，看着像驱动器死了，其实是我们自己把通道焊死了。
  * 停机和启动前都要调一次。 */
@@ -754,7 +755,7 @@ uint8_t Dev_Joint_ReadPos(int32_t *pos)
     uint32_t v   = 0;
     uint32_t now = HAL_GetTick();
 
-    /* 冻结态：只返回缓存，不碰 SDO。百赫兹控制环占用 SDO 时必开。 */
+    /* 冻结态：只返回缓存，不碰 SDO。控制环运行期间必开。 */
     if (s_pos_freeze != 0u)
     {
         if (pos != 0) *pos = s_pos_cache;

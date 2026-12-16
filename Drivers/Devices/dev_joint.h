@@ -15,7 +15,7 @@
  * ===================================================================== */
 
 /* ================ 一、运行模式（写 0x6060，读 0x6061） ================ */
-#define JOINT_MODE_PP       1       /* Profile Position，本项目唯一的落点 */
+#define JOINT_MODE_PP       1       /* Profile Position（PP 支路用） */
 #define JOINT_MODE_PV       3       /* Profile Velocity（0x6502 bit5 已确认支持） */
 #define JOINT_MODE_IP       7       /* Interpolated Position */
 #define JOINT_MODE_CSP      8       /* Cyclic Sync Position */
@@ -23,7 +23,7 @@
 #define JOINT_MODE_CST      10      /* Cyclic Sync Torque */
 /* 企业文档另有 11 力控 / 22 模拟量速度 / 23 模拟量力矩 / 31 脉冲位置 /
  * 42 PWM 速度 / 60 往复 / 62 多段，本项目用不到。
- * 实测：CSP / CSV / IP 在这台驱动器上全都跑不了，只有 PP 可用。 */
+ * 实测：CSP / CSV / IP 在这台驱动器上全都跑不了；PP 和 PV 可用。 */
 
 /* ================ 二、NMT 命令（另有 0x02 停止 / 0x82 复位通信） ================ */
 #define NMT_START_NODE      0x01u   /* 进 Operational，PDO 才开始生效 */
@@ -72,7 +72,8 @@ uint8_t Dev_Joint_SdoWriteBlock(uint16_t index, uint8_t sub, uint32_t value, uin
 
 /* ================ 六、TPDO1 ================
  * 出厂映射：0x6041 状态字(16) + 0x60FD 数字输入(32) + 0x6061 当前模式(8)
- * 位置默认不在里面，下面 Dev_Joint_Tpdo1SetupPos() 会改成 {0x6041, 0x6064}。
+ * 位置默认不在里面，下面 Dev_Joint_Tpdo1SetupPos() 会改成
+ * {0x6041, 0x6064} + 可选 0x6078 电流（第 3 项被拒就退回两项）。
  */
 uint16_t Dev_Joint_Status(void);
 uint32_t Dev_Joint_DigitalInputs(void);
@@ -80,8 +81,8 @@ uint8_t  Dev_Joint_ModeDisplay(void);
 uint16_t Dev_Joint_Emcy(void);              /* 最近一次 EMCY 错误码，0 = 无 */
 uint32_t Dev_Joint_EmcyCount(void);         /* EMCY 帧数，给故障发生时刻打时间戳 */
 
-/* 改映射成 {0x6041, 0x6064}：位置改走 PDO，运行期不用再发 SDO 轮询。
- * 必须在 NMT Start 之前调用（只有 Pre-operational 下能改映射）。成功返回 1。 */
+/* 改映射成 {0x6041, 0x6064} + 可选 0x6078：位置/电流改走 PDO，运行期不用再发
+ * SDO 轮询。必须在 NMT Start 之前调用（只有 Pre-operational 下能改映射）。成功返回 1。 */
 uint8_t  Dev_Joint_Tpdo1SetupPos(void);
 int32_t  Dev_Joint_TpdoGetPos(void);        /* 零开销取最新位置快照 */
 uint32_t Dev_Joint_TpdoPosCount(void);      /* 已收到的位置帧数，用来判链路死活 */
@@ -116,7 +117,7 @@ uint8_t  Dev_Joint_NmtState(void);
  * APP 层不要直接碰 0x6064 / SDO。
  * 位置反馈已经全走 TPDO1（Dev_Joint_TpdoGetPos），这个函数只在调试 / 自检里用。
  */
-uint8_t Dev_Joint_ReadPos(int32_t *pos);    /* 发一次 SDO 读，阻塞约 1~2 ms */
+uint8_t Dev_Joint_ReadPos(int32_t *pos);    /* 节流 20 Hz，命中返回缓存；发 SDO 时阻塞（超时 20 ms） */
 void    Dev_Joint_SetPosFreeze(uint8_t on); /* 置 1 后只返回缓存，不再发 SDO */
 
 /* ================ 九、统计 ================ */

@@ -43,11 +43,11 @@ void Dev_NJ70_Send_Quick_Cmd(uint8_t *tx_buffer)
 }
 
 /* =====================================================================
- *  主动上传开关（NJ 协议 V1.2 第 7 节，ADD8 校验版本）
+ *  主动上传开关（NJ 协议 V1.2 主动上传章节；本机回帧是第 5 节 CRC16 版）
  *  寄存器 0x019A 写 1 个字，值 = 频率档位：
  *      0x0000 = 100 Hz   0x0001 = 250 Hz   0x0002 = 500 Hz
  *      0x0003 = 1000 Hz  0x0004 = 2000 Hz  0x0005 = 4000 Hz
- *  传感器收到后回一帧 20 4E | float(频率) | ADD8，然后开始自动上传。
+ *  传感器收到后回一帧 20 4E | float(频率) | CRC16（8 字节），然后开始自动上传。
  *
  *  停止命令是 16 个 0xFF，没有回复。手册特别提醒：
  *  主动上传占满总线时停止命令可能挤不进去，要发多次。
@@ -55,8 +55,8 @@ void Dev_NJ70_Send_Quick_Cmd(uint8_t *tx_buffer)
 void Dev_NJ70_UploadStart(uint8_t *tx_buffer, uint8_t hz_code)
 {
 	/* 01 10 01 9A 00 01 02 00 <code> <crc_lo> <crc_hi>
-	 * crc 用现成的 Com_AddCheck 算不对（这是 Modbus CRC16），
-	 * 所以四档频率直接查表，和手册逐字节一致。 */
+	 * CRC 是 Modbus CRC16，不是 Com_AddCheck 的 ADD8；
+	 * 六档频率直接查表，和手册逐字节一致。 */
 	static const uint8_t cmd[6][11] = {
 		{0x01,0x10,0x01,0x9A,0x00,0x01,0x02,0x00,0x00,0xAB,0x6A},  /* 100 Hz */
 		{0x01,0x10,0x01,0x9A,0x00,0x01,0x02,0x00,0x01,0x6A,0xAA},  /* 250 Hz */

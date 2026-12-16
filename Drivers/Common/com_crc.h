@@ -9,7 +9,7 @@ uint8_t Com_AddCheck(uint8_t *buf, uint16_t len);
 
 /* NJ70 主动上传：8 字节帧，前 6 字节的 Modbus CRC16 放在第 7、8 字节（低字节先）。
  * 手册第 5 节（CRC 版）和 7 节（ADD8 版）的主站命令字节完全相同，
- * 只有从站回帧不同。实测本机主动上传走的是 CRC16 版（2 N.m 量程的 NJ70），
+ * 只有从站回帧不同。实测本机主动上传走的是 CRC16 版，
  * 而 01 06 一问一答走的是 ADD8 版，两个要分开处理。 */
 uint16_t Com_Crc16Modbus(const uint8_t *buf, uint16_t len);
 

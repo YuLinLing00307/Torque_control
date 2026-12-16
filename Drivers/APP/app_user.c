@@ -69,7 +69,7 @@ void App_Key_Task(void)
 		}
 	}
 
-	/* KEY1：力控模式切 F_cmd（0 -> 0.3 -> 0.5 -> 1.0 -> 1.5 N.m 循环），
+	/* KEY1：力控模式切 F_cmd（0 -> 0.3 -> 0.5 -> 1.0 -> 2.0 N.m 循环），
 	 * 零力顺应模式切导纳增益档（中 → 软 → 硬）。
 	 * 具体走哪条在 App_Joint_Adm_Key1 里按 APP_JOINT_FC 分。 */
 	if (key_down == 2)

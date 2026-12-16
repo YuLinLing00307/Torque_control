@@ -34,11 +34,6 @@ extern TIM_HandleTypeDef htim3;
 #define ADM_STOP_DRV_FAULT 7u    /* 驱动器自身故障（0x6041 bit3）*/
 #define ADM_STOP_NOCT      8u    /* 力控：走了很远还没读到力，挡块不在范围内 */
 
-/* ---- 位置读数合理性校验：挡住节点重连 / 半帧拼接产生的离谱值 ---- */
-#define ADM_FDB_ABS_MAX      (1048576L)  /* +-2 圈 */
-#define ADM_FDB_COUNT_PER_MS (542L)      /* 270882 counts/s 的 2 倍 */
-#define ADM_FDB_SLACK_CNT    (2000L)
-
 /* ---- 扫角自检参数（重拟合重力矩时用，日常不跑）---- */
 #define TEST_STEP_MS       300u
 #define MOVE_TIMEOUT_MS   8000u
@@ -60,7 +55,7 @@ static volatile uint32_t s_adm_beat      = 0u;
 static volatile float    s_adm_delta_pos = 0.0f;
 static volatile float    s_adm_delta_vel = 0.0f;
 static volatile float    s_adm_pos_cmd   = 0.0f;  /* 导纳模型算出的位置 */
-static volatile float    s_adm_pos_tgt   = 0.0f;  /* 实际写进 0x607A 的目标 */
+static volatile float    s_adm_pos_tgt   = 0.0f;  /* 位置目标（PP 写 0x607A，PV 只用于 err 看门狗） */
 static volatile float    s_adm_tau_grav  = 0.0f;  /* 当前姿态重力矩 */
 
 /* ---- 增益档位 ----
@@ -82,7 +77,7 @@ static volatile float   s_adm_inv_m = 1.0f / ADM_M;
 static const float      s_fc_cmd_tab[FC_CMD_NUM] = { 0.0f, 0.3f, 0.5f, 1.0f, 2.0f };
 static volatile uint8_t s_fc_gear      = 0u;      /* 当前档位索引 0..FC_CMD_NUM-1 */
 static volatile float   s_fc_tau_cmd   = 0.0f;    /* 期望力矩 [N.m] */
-static volatile float   s_fc_tau_meas  = 0.0f;    /* 臂实际输出力矩 [N.m] = -(tap - grav) */
+static volatile float   s_fc_tau_meas  = 0.0f;    /* 臂实际输出力矩 [N.m] = torque - tau_grav */
 static volatile float   s_fc_delta_pos = 0.0f;    /* 位置偏移（积分器状态）：相对 pos_ref [counts] */
 static float            s_fc_delta_prev = 0.0f;   /* 上上拍的偏移，二阶导纳的 d2 */
 
@@ -131,8 +126,8 @@ static float    s_jk_snap_e[JK_TR_N];
 #endif
 
 /* 500 Hz 环形缓存：停机后统一算振动指标，运行期不打印。
- * 存电流是学论文用电机电流当"力"看（NJ70 只有 20 Hz + 3.8 Hz 低通，
- * 耳朵听到的 20~30 Hz 以上抖动在传感器数据里根本不存在）。
+ * 存电流是学论文用电机电流当"力"看（NJ70 力通道只有 19 Hz 一阶低通，
+ * 耳朵听到的高频抖动在传感器力数据里基本没有）。
  * 2026-11-19：从 jerk 块里搬出来 —— APP_JOINT_JERKLIM = 0 也要采，
  * 因为 =0 是基线，没有它就没法回答"限幅到底有没有用"。 */
 static float    s_cap_cur[JK_BUF_N];
@@ -231,7 +226,6 @@ static int32_t          s_adm_pos_home  = 0;      /* 软限位基准 */
 static int32_t          s_adm_pos_fdb   = 0;
 static uint32_t         s_adm_pos_t     = 0u;     /* 上次收到位置帧的时刻 */
 static uint32_t         s_adm_tpdo_lc   = 0u;     /* 上一帧 TPDO 计数，判新帧 */
-static uint8_t          s_adm_fdb_valid = 0u;
 static uint16_t         s_adm_sw        = 0xFFFFu;  /* 0x6041，来自 TPDO */
 static uint16_t         s_adm_sw_last   = 0xFFFFu;
 
@@ -340,30 +334,9 @@ static const char *Adm_DrvFaultName(uint32_t code)
  * ===================================================================== */
 
 /* ---------------------------------------------------------------------
- *  位置读数是否可信
- * ------------------------------------------------------------------- */
-static uint8_t Adm_PosAccept(int32_t now)
-{
-    int32_t  d;
-    int32_t  lim;
-    uint32_t ms;
-
-    if (now > ADM_FDB_ABS_MAX || now < -ADM_FDB_ABS_MAX) return 0u;
-    if (s_adm_fdb_valid == 0u) return 1u;
-
-    d  = now - s_adm_pos_fdb;
-    ms = uwTick - s_adm_pos_t;
-    if (ms > 500u) ms = 500u;
-
-    lim = (int32_t)ms * ADM_FDB_COUNT_PER_MS + ADM_FDB_SLACK_CNT;
-    if (d > lim || d < -lim) return 0u;
-
-    return 1u;
-}
-
-/* ---------------------------------------------------------------------
  *  从 TPDO 取位置与状态字。没有新帧时什么都不做 ——
  *  一帧都没来过时绝不能把 0 当位置。
+ *  CAN 帧自带 CRC 且 DLC 固定，读数原样采用，不再设幅值 / 变化率门槛。
  * ------------------------------------------------------------------- */
 static void Adm_PollTpdo(void)
 {
@@ -372,22 +345,15 @@ static void Adm_PollTpdo(void)
     if (c != s_adm_tpdo_lc)
     {
         s_adm_tpdo_lc = c;
-
-        int32_t p = Dev_Joint_TpdoGetPos();
-
-        if (Adm_PosAccept(p) != 0u)
-        {
-            s_adm_pos_fdb   = p;
-            s_adm_pos_t     = uwTick;
-            s_adm_fdb_valid = 1u;
-        }
-        s_adm_sw = Dev_Joint_Status();
+        s_adm_pos_fdb = Dev_Joint_TpdoGetPos();
+        s_adm_pos_t   = uwTick;
+        s_adm_sw      = Dev_Joint_Status();
     }
 }
 /* ---------------------------------------------------------------------
  *  PP 换点：0x0F(bit4=0) -> 写 0x607A -> 0x3F(bit4 上升沿 = 采信新点)。
  *  两条写之间各留 1 ms 给驱动器清 bit12，实测连跑上千点零失败。
- *  注：IP / CSP / CSV 三种模式都实测过，这台驱动器只有 PP 能用，别再试。
+ *  注：IP / CSP / CSV 三种模式都实测过，这台驱动器跑不了；PP 和 PV 可用。
  * ------------------------------------------------------------------- */
 static uint8_t Adm_PpSend(int32_t tgt)
 {
@@ -466,7 +432,7 @@ static float Adm_JerkLimit(float dstar)
 
 #if (APP_JOINT_JERKLIM == 1)
     /* cP：jerk 上限随加速度移动（式 7c / 28i / 28j）
-     * 加速度为正（冲出去）-> 正 jerk 收紧到 -JK_JY 一侧、负 jerk 放开到 -JK_J；
+     * 加速度为正（冲出去）-> 正 jerk 收紧到 +JK_JY 一侧、负 jerk 放开到 -JK_J；
      * 加速度为负则相反。就是论文 Fig.3(c) 那两个被"切掉角"的象限。 */
     jb = (-JK_H * a1 - JK_JS) / (1.0f + JK_H * T);
     if (jb > -JK_JY) jb = -JK_JY;
@@ -484,8 +450,8 @@ static float Adm_JerkLimit(float dstar)
     lo = vb;  if (ab > lo) lo = ab;  if (jb > lo) lo = jb;
     hi = vt;  if (at < hi) hi = at;  if (jt < hi) hi = jt;
 
-    /* 参数不满足式 (32) 时 L_k 会是空集（下界高于上界），这时退化成只限上限，
-     * 免得 j 取到 NaN 或者乱跳。正常参数不会走到这里。 */
+    /* 参数不满足式 (32) 时 L_k 会是空集（下界高于上界），这时把 j 钉在 hi，
+     * 免得空区间里乱跳。正常参数不会走到这里。 */
     if (lo > hi) lo = hi;
 
     /* j* 和 lo/hi 都记一笔，停机后看：
@@ -539,6 +505,12 @@ static float Adm_JerkLimit(float dstar)
     /* 式 (28m) */
     dk = 3.0f * s_jk_d1 - 3.0f * s_jk_d2 + s_jk_d3 + T2 * T * j;
 
+    /* 输出也要钳在偏移上限内。调用前 d* 钳了 ±FC_DELTA_MAX，但限幅器的
+     * 三阶外推在高速撞上限时会顺着惯性冲出去（实测到 -68685），
+     * 随后 d* 钉回 -62000，下一拍 j* 被算出 8e11 的假峰。状态存钳位后的值。 */
+    if (dk >  FC_DELTA_MAX) dk =  FC_DELTA_MAX;
+    if (dk < -FC_DELTA_MAX) dk = -FC_DELTA_MAX;
+
     s_jk_d3 = s_jk_d2;
     s_jk_d2 = s_jk_d1;
     s_jk_d1 = dk;
@@ -566,7 +538,7 @@ static float Adm_JerkLimit(float dstar)
 
 #if (APP_JOINT_FC != 0u)
 /* ---------------------------------------------------------------------
- *  采样：ISR 每拍（500 Hz）调一次，只往 RAM 里写三个 float。
+ *  采样：ISR 每拍（500 Hz）调一次，把五路采样写进 RAM（JERKLIM=0 时少 acc 一路）。
  *  运行期一律不 printf —— 串口一帧 40 字节要 3.5 ms @115200，比整拍还长，
  *  打一次就把节拍拖歪一次。
  * ------------------------------------------------------------------- */
@@ -683,8 +655,8 @@ static void Adm_CapReport(void)
     if (Dev_Joint_TpdoCurCount() == 0u)
         printf("[CAP]   !! 0x6078 电流帧一帧都没收到，下面电流那行全是 0,别信\r\n");
 
-    /* 顺序按论文 Table 3/4：位置 / 速度 / 加速度 / jerk / 力。
-     * jerk 那项由 Adm_JerkReport 单独打，这里打前两项。
+    /* 顺序按论文 Table 3/4：这里打 位置 / 速度 / 加速度 / F_meas / 电流，
+     * jerk 那项由 Adm_JerkReport 单独打。
      * 力那项只能当参考：NJ70 到 19 Hz 就截止，15 Hz 高通之后只剩 15~19 Hz
      * 一条缝，数值比论文小 600 多倍。 */
     {
@@ -1052,21 +1024,19 @@ static void Adm_Solve100(void)
             {
                 /* 只有 tau_out 恰好 == 0 才进得来（FC_TAU_DZ=0 时形同虚设，
                  * 保留以备重新启用死区）。作用：令 d2 = d1，速度当拍归零。
-                 * 二阶递推在 f=0 时仍按 1.96*d1 - 0.96*d2 走，时间常数
-                 * M/B = 0.05 s，v=20000 counts/s 时滑 1000 counts(0.7 deg)。 */
+                 * 二阶递推在 f=0 时仍按 ~1.984*d1 - 0.984*d2 走，时间常数
+                 * M/B = 0.125 s，v=20000 counts/s 时滑约 2500 counts(1.7 deg)。 */
                 tau_out = 0.0f;
                 s_fc_delta_prev = s_fc_delta_pos;
             }
             err_tau = s_fc_tau_cmd - tau_out;
         }
 
-        /* ---- 论文式 (3.2)：K = 0 的二阶导纳，后向欧拉离散
-         *     q*_k = [(2M + BT)*d1 - M*d2 + T^2*f] / (M + BT)
+        /* ---- 二阶导纳，后向欧拉离散（K 非零的通式，K = 0 时退化成纯积分）
+         *     q*_k = [(2M + BT)*d1 - M*d2 + T^2*f] / (M + BT + K*T^2)
          * d1/d2 取上两拍实际发出去的偏移，也就是限幅之后的值，f = err_tau。
-         * M = 0 时代进去就是 d1 + (T/B)*f，也就是 11-19 之前那行纯积分
-         *     pos_cmd = pos_ref + Ki * INT(tau_cmd - tau_out) dt
-         * 所以这是同一个式子的两个特例，不是另起一套控制，力环增益没动。
-         * 多出来的 M 把"速度 = Ki*力"改成"加速度 = (力 - B*速度)/M"：
+         * K=0 时稳态速度 v = f/B；这一支只是把 M/B/K 换成论文值，
+         * 不是另起一套控制。M 把"速度 = f/B"改成"加速度 = (f - B*速度 - K*位移)/M"：
          * 力噪声不再直接变成速度噪声，jerk 从 8.5e7 掉到 8.4e5。 */
 #if (FC_RAMP_EN != 0u)
         /* ---- 实验二：pd 斜坡 ----
@@ -1125,7 +1095,7 @@ static void Adm_Solve100(void)
         delta_next = Adm_JerkLimit(delta_next);
         s_fc_delta_pos = delta_next;
 #else
-        /* ---- 限斜率：Ki 步进、F_cmd 换挡都不能变成单拍大跳 ----
+        /* ---- 限斜率：F_cmd 换挡、二阶递推都不能变成单拍大跳 ----
          * PP 模式每拍给一个绝对目标点，跳太远驱动器要重新规划，实测会顶出
          * 超调（ADM_VEL_MAX*ADM_DT = 26 counts 是原设计上限，这里留 8% 余量）。 */
         jump = delta_next - s_fc_delta_pos;
@@ -1248,8 +1218,8 @@ static void Adm_Solve100(void)
     Adm_Capture();             /* 500 Hz 存 RAM，停机统一算，运行期不打印 */
 
     /* ---- 波形缓存也在这里存（2026-12-11）----
-     * 原来在 App_Joint_Adm_Task 里存，被 ADM_STR_MS=40 ms 的节流卡成 25 Hz，
-     * 再被 FC_PRINT_MS 卡成 5 Hz：1.7 Hz 一周期只有 2.9 个点，周期量不准。
+     * 原来在 App_Joint_Adm_Task 里存，被 ADM_STR_MS=40 ms 的节流卡成 25 Hz：
+     * 1.7 Hz 一周期只有 2.9 个点，周期量不准。
      * 这里每拍都是刚算完的值，pos_cmd / vel / F_meas 同一时刻。 */
     Adm_FcLog(s_fc_tau_meas,
               s_adm_pos_fdb,
@@ -1267,8 +1237,12 @@ static void Adm_Solve100(void)
         if (j > s_adm_jump_pk) s_adm_jump_pk = j;
         if (e > s_adm_err_pk)
         {
-            s_adm_err_pk    = e; 
+            s_adm_err_pk = e;
+#if (APP_JOINT_PVFC != 0u)
+            s_adm_vel_at_pk = (int32_t)s_pvfc_vel;
+#else
             s_adm_vel_at_pk = (int32_t)delta_vel;
+#endif
         }
         s_adm_tgt_prev = target;
     }
@@ -1310,6 +1284,297 @@ static void Adm_Solve100(void)
 #endif
 }
 
+/* =====================================================================
+ *  四之四、响应延迟测试（APP_JOINT_LAT = 1）
+ *
+ *  启动流程跑完（使能、PV、0x60FF=0、TPDO/RPDO 通）后不进递推，
+ *  由 1 kHz 拍号自己走时序：静置 -> 0x60FF 阶跃 -> 回 0 -> 反向。
+ *
+ *  起点是发帧那一拍：这一拍里改 s_pvfc_vel，紧跟着 RPDO 发出去。
+ *  终点是 0x6078 电流首次偏离基线、0x6064 位置首次偏离 LAT_POS_THR。
+ *  拍号就是 ms；反馈本身 2 ms 一帧，测出来的分辨率也就 2 ms。
+ * ===================================================================== */
+#if (APP_JOINT_LAT != 0u)
+
+static volatile struct
+{
+    int32_t fdb;
+    int16_t cur;
+    int16_t pad;
+    int32_t cmd;                     /* 这一拍的 0x60FF 指令 counts/s */
+} s_lat_log[LAT_WIN_POST + 1u];      /* 最后一轮的逐拍窗口 */
+
+static uint16_t s_lat_tick   = 0u;   /* 进 RUN 后的拍号 [ms] */
+static uint8_t  s_lat_round  = 0u;   /* 当前轮 */
+static uint8_t  s_lat_inj    = 0u;   /* 本轮已注入 */
+static volatile uint8_t s_lat_done = 0u;
+static uint8_t  s_lat_rep    = 0u;
+static uint16_t s_lat_tstep  = 0u;   /* 注入拍号 */
+static int32_t  s_lat_pbase  = 0;    /* 注入时的位置 */
+static int16_t  s_lat_cbase  = 0;    /* 电流基线 [permil] */
+static int16_t  s_lat_cthr   = 0;    /* 电流阈值 +- [permil] */
+static float    s_lat_csum   = 0.0f;
+static float    s_lat_csum2  = 0.0f;
+static uint16_t s_lat_bn     = 0u;
+static volatile int16_t s_lat_tcur[LAT_ROUNDS];
+static volatile int16_t s_lat_tpos[LAT_ROUNDS];
+static volatile int16_t s_lat_rbase[LAT_ROUNDS];
+static volatile int16_t s_lat_rthr[LAT_ROUNDS];
+static int16_t s_lat_cbuf[LAT_BASE_N];
+
+/* 小数组取中位数，n <= LAT_BASE_N；用拷贝排序，不改原缓冲 */
+static float Adm_Lat_Med(const int16_t *a, uint16_t n)
+{
+    int16_t  v[LAT_BASE_N];
+    uint16_t i;
+    uint16_t j;
+    int16_t  k;
+
+    if (n == 0u) return 0.0f;
+    for (i = 0u; i < n; i++) v[i] = a[i];
+    for (i = 1u; i < n; i++)
+    {
+        k = v[i];
+        j = i;
+        while ((j > 0u) && (v[j - 1u] > k))
+        {
+            v[j] = v[j - 1u];
+            j--;
+        }
+        v[j] = k;
+    }
+    if ((n & 1u) != 0u) return (float)v[n / 2u];
+    return 0.5f * ((float)v[n / 2u - 1u] + (float)v[n / 2u]);
+}
+
+static void Adm_Lat_Reset(void)
+{
+    uint8_t i;
+
+    s_lat_tick  = 0u;
+    s_lat_round = 0u;
+    s_lat_inj   = 0u;
+    s_lat_done  = 0u;
+    s_lat_rep   = 0u;
+    s_lat_tstep = 0u;
+    s_lat_pbase = 0;
+    s_lat_cbase = 0;
+    s_lat_cthr  = 0;
+    s_lat_csum  = 0.0f;
+    s_lat_csum2 = 0.0f;
+    s_lat_bn    = 0u;
+    for (i = 0u; i < LAT_ROUNDS; i++)
+    {
+        s_lat_tcur[i]  = -1;
+        s_lat_tpos[i]  = -1;
+        s_lat_rbase[i] = 0;
+        s_lat_rthr[i]  = 0;
+    }
+}
+
+/* 每 1 kHz 进一次。beat = 1 表示这一拍同时是 500 Hz 的发帧拍 */
+static void Adm_Lat_Tick(uint8_t beat)
+{
+    uint16_t t;
+    uint16_t local;
+    int32_t  cur;
+    uint8_t  r;
+
+    if (s_lat_done != 0u) return;
+
+    t = s_lat_tick;
+    s_lat_tick = (uint16_t)(t + 1u);
+
+    /* 过了一轮的边界就进下一轮，基线重新攒 */
+    while ((s_lat_round < LAT_ROUNDS) &&
+           (t >= (uint32_t)LAT_SETTLE_MS +
+                 ((uint32_t)s_lat_round + 1u) * (uint32_t)LAT_RD_MS))
+    {
+        s_lat_round++;
+        s_lat_inj   = 0u;
+        s_lat_csum  = 0.0f;
+        s_lat_csum2 = 0.0f;
+        s_lat_bn    = 0u;
+    }
+    if (s_lat_round >= LAT_ROUNDS)
+    {
+        s_lat_done = 1u;
+        if (beat != 0u) s_pvfc_vel = 0.0f;
+        return;
+    }
+
+    if (t < LAT_SETTLE_MS)
+    {
+        if (beat != 0u) s_pvfc_vel = 0.0f;
+        return;
+    }
+
+    r = s_lat_round;
+    local = (uint16_t)(t - ((uint32_t)LAT_SETTLE_MS + (uint32_t)r * (uint32_t)LAT_RD_MS));
+    cur = (int32_t)Dev_Joint_TpdoGetCur();
+
+    if (s_lat_inj == 0u)
+    {
+        if (local < LAT_PRE_MS)
+        {
+            /* 静止段，末尾 LAT_BASE_N 拍采电流基线（只采发帧拍，
+             * 0x6078 本来就是 2 ms 一帧，采 1 ms 只是重复同一个值） */
+            if (beat != 0u) s_pvfc_vel = 0.0f;
+            if (local >= (uint16_t)(LAT_PRE_MS - LAT_BASE_N))
+            {
+                if (beat != 0u)
+                {
+                    if (s_lat_bn < LAT_BASE_N) s_lat_cbuf[s_lat_bn] = (int16_t)cur;
+                    s_lat_bn++;
+                }
+            }
+            return;
+        }
+
+        /* 注入只在发帧拍做，拍号才跟帧对齐 */
+        if (beat == 0u) return;
+        {
+            float mean;
+            float sig;
+            int32_t thr;
+            int16_t dev[LAT_BASE_N];
+            uint16_t n;
+            uint16_t i;
+            int32_t  d1;
+
+            /* 基线用中位数 + MAD：均值/方差被一个尖峰污染，阈值就会被顶到
+             * 比阶跃本身还高，整轮永远不触发（12-16 第 7 轮 105 ms 就是这个） */
+            n = (s_lat_bn <= LAT_BASE_N) ? s_lat_bn : LAT_BASE_N;
+            mean = Adm_Lat_Med(s_lat_cbuf, n);
+            for (i = 0u; i < n; i++)
+            {
+                d1 = (int32_t)s_lat_cbuf[i] - (int32_t)mean;
+                if (d1 < 0) d1 = -d1;
+                dev[i] = (int16_t)d1;
+            }
+            sig = 1.4826f * Adm_Lat_Med(dev, n);
+            thr = (int32_t)(4.0f * sig + 2.0f);
+            if (thr < 20)  thr = 20;
+            if (thr > 250) thr = 250;
+
+            s_lat_cbase = (int16_t)mean;
+            s_lat_cthr  = (int16_t)thr;
+            s_lat_rbase[r] = (int16_t)mean;
+            s_lat_rthr[r]  = (int16_t)thr;
+            s_lat_pbase = s_adm_pos_fdb;
+            s_lat_tstep = t;
+            s_lat_inj   = 1u;
+            s_pvfc_vel  = ((r & 1u) != 0u) ? (-LAT_VEL) : (LAT_VEL);
+
+            s_lat_log[0].fdb = s_adm_pos_fdb;
+            s_lat_log[0].cur = (int16_t)cur;
+            s_lat_log[0].cmd = (int32_t)s_pvfc_vel;
+        }
+        return;
+    }
+
+    {
+        int16_t d = (int16_t)(t - s_lat_tstep);
+        int32_t dc;
+        int32_t df;
+
+        if ((beat != 0u) && (d >= (int16_t)LAT_STEP_MS)) s_pvfc_vel = 0.0f;
+
+        if ((d >= 0) && (d <= (int16_t)LAT_WIN_POST))
+        {
+            s_lat_log[d].fdb = s_adm_pos_fdb;
+            s_lat_log[d].cur = (int16_t)cur;
+            s_lat_log[d].cmd = (int32_t)s_pvfc_vel;
+        }
+
+        if (d <= 0) return;
+
+        if (s_lat_tcur[r] < 0)
+        {
+            dc = cur - (int32_t)s_lat_cbase;
+            if (dc < 0) dc = -dc;
+            if (dc >= (int32_t)s_lat_cthr) s_lat_tcur[r] = d;
+        }
+        if (s_lat_tpos[r] < 0)
+        {
+            df = s_adm_pos_fdb - s_lat_pbase;
+            if (df < 0) df = -df;
+            if (df >= (int32_t)LAT_POS_THR) s_lat_tpos[r] = d;
+        }
+    }
+}
+
+static void Adm_Lat_Report(void)
+{
+    uint8_t i;
+    float   sc = 0.0f;
+    float   sp = 0.0f;
+    uint8_t nc = 0u;
+    uint8_t np = 0u;
+
+    printf("\r\n[LAT] ---- 响应延迟：0x60FF 阶跃 %.0f counts/s (%.1f deg/s)，%u 轮 ----\r\n",
+           (double)LAT_VEL, (double)COUNT_TO_DEG((int32_t)LAT_VEL), (unsigned)LAT_ROUNDS);
+    printf("[LAT]   t_cur = 0x6078 电流首次偏离基线（阈值 4*sigma+2，限 20~250 permil）\r\n");
+    printf("[LAT]   t_pos = 0x6064 位置首次偏离 %d counts\r\n", (int)LAT_POS_THR);
+    printf("[LAT]   轮  方向   t_cur(ms)   t_pos(ms)   base   thr\r\n");
+    for (i = 0u; i < LAT_ROUNDS; i++)
+    {
+        printf("[LAT]   %u    %s     %6d      %6d   %5d  %4d\r\n",
+               (unsigned)(i + 1u), ((i & 1u) != 0u) ? "-" : "+",
+               (int)s_lat_tcur[i], (int)s_lat_tpos[i],
+               (int)s_lat_rbase[i], (int)s_lat_rthr[i]);
+        if (s_lat_tcur[i] >= 0) nc++;
+        if (s_lat_tpos[i] >= 0) np++;
+    }
+    {
+        int16_t sc2[LAT_ROUNDS];
+        int16_t sp2[LAT_ROUNDS];
+        uint8_t j;
+        uint8_t a = 0u;
+        uint8_t b = 0u;
+        for (j = 0u; j < LAT_ROUNDS; j++)
+        {
+            if (s_lat_tcur[j] >= 0) sc2[a++] = s_lat_tcur[j];
+            if (s_lat_tpos[j] >= 0) sp2[b++] = s_lat_tpos[j];
+        }
+        sc = Adm_Lat_Med(sc2, a);
+        sp = Adm_Lat_Med(sp2, b);
+    }
+    printf("[LAT]   有效轮中位数：t_cur %.1f ms（%u 轮），t_pos %.1f ms（%u 轮）\r\n",
+           (double)sc, (unsigned)nc, (double)sp, (unsigned)np);
+    printf("[LAT]   末轮电流基线 %+d permil，阈值 +-%d permil\r\n",
+           (int)s_lat_cbase, (int)s_lat_cthr);
+    printf("[LAT]   末轮逐拍：d=注入后 ms；dpos 相对注入时位置\r\n");
+    printf("[LAT]     d      fdb    dpos    cur\r\n");
+    for (i = 0u; i <= LAT_WIN_POST; i++)
+    {
+        printf("[LAT]   %3u  %8ld  %+6ld  %5d\r\n",
+               (unsigned)i, (long)s_lat_log[i].fdb,
+               (long)(s_lat_log[i].fdb - s_lat_pbase),
+               (int)s_lat_log[i].cur);
+    }
+    printf("[LAT] 末轮 CSV（1 ms 原始行，重复值是 TPDO 2 ms 一帧的保持）：\r\n");
+    printf("LATCSV,d,cmd,fdb,cur\r\n");
+    for (i = 0u; i <= LAT_WIN_POST; i++)
+    {
+        printf("LATCSV,%u,%ld,%ld,%d\r\n",
+               (unsigned)i, (long)s_lat_log[i].cmd,
+               (long)s_lat_log[i].fdb, (int)s_lat_log[i].cur);
+    }
+    printf("[LAT] 测完按 KEY0 停机\r\n");
+}
+
+static void Adm_Lat_Task(void)
+{
+    if ((s_lat_done != 0u) && (s_lat_rep == 0u))
+    {
+        s_lat_rep = 1u;
+        Adm_Lat_Report();
+    }
+}
+
+#endif   /* APP_JOINT_LAT != 0 */
+
 /* ---------------------------------------------------------------------
  *  TIM3 中断入口（1 kHz，经 ADM_SUB 分频后递推）
  *  递推 + 发 RPDO。PP 换点仍由主循环负责。
@@ -1325,10 +1590,20 @@ static void App_Joint_Adm_Isr(void)
 
     if (s_adm_run == 0u) return;
 
-    if (++div < ADM_SUB) return;
+    if (++div < ADM_SUB)
+    {
+#if (APP_JOINT_LAT != 0u)
+        Adm_Lat_Tick(0u);   /* 非发帧拍也记一行，看反馈是哪一拍到的 */
+#endif
+        return;
+    }
     div = 0u;
 
+#if (APP_JOINT_LAT != 0u)
+    Adm_Lat_Tick(1u);       /* 发帧拍：这一拍里改 s_pvfc_vel，紧跟着发出去 */
+#else
     Adm_Solve100();
+#endif
 
 #if (APP_JOINT_PVFC != 0u)
     /* RPDO 在这里发。Bsp_Can_SendData 已去掉 20000 次忙等，
@@ -1369,22 +1644,42 @@ static void App_Joint_Adm_Step(void)
     {
     case 1u:
         Dev_Joint_SetPosFreeze(1u);      /* 独占 SDO：挡住 app_nj70 的周期性位置读 */
-#if (APP_JOINT_FC != 0u)
+#if (APP_JOINT_LAT != 0u)
+        printf("\r\n[ADM] ===== 延迟测试启动（PV 速度模式 · 0x60FF 阶跃）=====\r\n");
+#elif (APP_JOINT_FC != 0u)
+#if (APP_JOINT_PVFC != 0u)
+        printf("\r\n[ADM] ===== 力控模式启动（PV 速度流 · %u Hz 递推）=====\r\n",
+               (unsigned)(ADM_ISR_HZ / ADM_SUB));
+#else
         printf("\r\n[ADM] ===== 力控模式启动（PP 位置流 · %u ms 换点）=====\r\n",
                (unsigned)ADM_STR_MS);
+#endif
         printf("[ADM] K=%.3e N.m/count (%.2f N.m/rad)  F_cmd 全程 0\r\n",
                (double)FC_K_STIFF, (double)(FC_K_STIFF * 83447.0f));
 #if (FC_RAMP_EN != 0u)
         printf("[ADM] 实验二：pd 斜坡 %.3f deg/s（方向 %+d），%u ms 后启动\r\n",
                (double)FC_RAMP_DPS, (int)FC_RAMP_DIR, (unsigned)FC_RAMP_DELAY_MS);
+#else
+        printf("[ADM] 实验一：pd 固定，手推末端；K=%.2f N.m/rad\r\n",
+               (double)(FC_K_STIFF * 83447.0f));
 #endif
         printf("[ADM] 力矩符号 %.0f  积分上限 %.0f counts\r\n",
                (double)ADM_TAU_SIGN, (double)FC_DELTA_MAX);
+#if (APP_JOINT_JERKLIM != 0u)
+        printf("[ADM] 单拍跳变 <= %.0f counts（jerk 限幅速度上限 JK_V*DT）\r\n",
+               (double)(JK_V * ADM_DT));
+#else
         printf("[ADM] 单拍跳变 <= %.0f counts\r\n",
                (double)FC_DELTA_STEP);
+#endif
+#else
+#if (APP_JOINT_PVFC != 0u)
+        printf("\r\n[ADM] ===== 导纳控制启动（PV 速度流 · %u Hz 递推）=====\r\n",
+               (unsigned)(ADM_ISR_HZ / ADM_SUB));
 #else
         printf("\r\n[ADM] ===== 导纳控制启动（PP 位置流 · %u ms 换点）=====\r\n",
                (unsigned)ADM_STR_MS);
+#endif
         printf("[ADM] M=%.2e  B=%.2e  K=%.2e  软限位 +-%.1f deg (预设 %d)\r\n",
                (double)s_adm_m, (double)s_adm_b, (double)s_adm_k,
                (double)ADM_LIMIT_DEG, (int)ADM_PRESET);
@@ -1489,7 +1784,7 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 5u:
-        /* 0x6081 轮廓速度：设成 20000 counts/s，远高于软件限速 ADM_VEL_MAX。
+        /* 0x6081 轮廓速度：设成 ADM_PROF_VEL = 45000 counts/s，远高于软件限速 ADM_VEL_MAX。
          * 只是给 PP 规划器一个上限，真正约束速度的是我们自己的递推。 */
         if (!Adm_Wr(OD_PROFILE_VELOCITY, 0u, (uint32_t)ADM_PROF_VEL, 4u))
         {
@@ -1512,10 +1807,18 @@ static void App_Joint_Adm_Step(void)
          * 探针实测 1e6 时 0->10 deg/s 要 14.56 ms，把整条上升沿压死；
          * 3e6 降到 4.85 ms，且 t90 降幅与理论斜坡减少一致（兑现率 99%），
          * 说明没撞电流限制。力控的速度指令远小于 10 deg/s，3e6 基本等于阶跃。 */
+#if (APP_JOINT_LAT != 0u)
+        if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, (uint32_t)LAT_PROF_ACC, 4u))
+#else
         if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, 3000000u, 4u))
+#endif
             printf("[WARN] 写 0x6083 失败 abort=0x%08lX\r\n",
                    (unsigned long)Dev_Joint_SdoAbortCode());
+#if (APP_JOINT_LAT != 0u)
+        if (!Adm_Wr(OD_PROFILE_DECEL, 0u, (uint32_t)LAT_PROF_ACC, 4u))
+#else
         if (!Adm_Wr(OD_PROFILE_DECEL, 0u, 3000000u, 4u))
+#endif
             printf("[WARN] 写 0x6084 失败 abort=0x%08lX\r\n",
                    (unsigned long)Dev_Joint_SdoAbortCode());
 #else
@@ -1527,8 +1830,16 @@ static void App_Joint_Adm_Step(void)
                    (unsigned long)Dev_Joint_SdoAbortCode());
 #endif
         if (Adm_Rd(OD_PROFILE_ACCEL, 0u, &v))
+#if (APP_JOINT_LAT != 0u)
+            printf("[ADM] 0x6083 轮廓加速度 = %lu counts/s^2（延迟测试，近似阶跃）\r\n",
+                   (unsigned long)v);
+#elif (APP_JOINT_PVFC != 0u)
+            printf("[ADM] 0x6083 轮廓加速度 = %lu counts/s^2（PV 速度指令爬升率）\r\n",
+                   (unsigned long)v);
+#else
             printf("[ADM] 0x6083 轮廓加速度 = %lu counts/s^2（换点周期 %u ms）\r\n",
                    (unsigned long)v, (unsigned)ADM_STR_MS);
+#endif
         if (Adm_Rd(OD_PROFILE_DECEL, 0u, &v))
             printf("[ADM] 0x6084 轮廓减速度 = %lu counts/s^2\r\n", (unsigned long)v);
 
@@ -1554,7 +1865,7 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 7u:
-        /* TPDO1 映射 {0x6041, 0x6064} + 抑制时间清零 + 2 ms 事件定时。
+        /* TPDO1 映射 {0x6041, 0x6064} + 可选 0x6078，抑制时间清零 + 2 ms 事件定时。
          * 必须在 Pre-operational 下改映射，函数内部会自己退 PreOp。 */
         if (Dev_Joint_Tpdo1SetupPos() == 0u)
         {
@@ -1574,8 +1885,9 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 8u:
-        /* 使能前先把 0x607A 钉在当前位置并让驱动器采信，
-         * 否则它会拿上一轮残留的目标一路冲过去（0x8400 就是这么来的）。 */
+        /* 使能前先预置目标：PP 下把 0x607A 钉在当前位置并让驱动器采信，
+         * 否则它会拿上一轮残留的目标一路冲过去（0x8400 就是这么来的）；
+         * PV 下把 0x60FF 目标速度清 0。 */
         if (!Adm_Rd(OD_POSITION_ACTUAL, 0u, &v))
         {
             Adm_Fail("读 0x6064 超时，拿不到起始位置");
@@ -1588,8 +1900,13 @@ static void App_Joint_Adm_Step(void)
         s_adm_delta_pos = 0.0f;
         s_adm_delta_vel = 0.0f;
         s_adm_tau_grav  = App_Joint_GetGravityTorque(s_adm_pos_fdb);
+#if (APP_JOINT_PVFC != 0u)
+        printf("[ADM] 失能态位置 %ld counts (%.2f deg)，预置 0x60FF=0\r\n",
+               (long)s_adm_pos_ref, (double)COUNT_TO_DEG(s_adm_pos_ref));
+#else
         printf("[ADM] 失能态位置 %ld counts (%.2f deg)，预置 0x607A\r\n",
                (long)s_adm_pos_ref, (double)COUNT_TO_DEG(s_adm_pos_ref));
+#endif
 
 #if (APP_JOINT_PVFC != 0u)
         /* PV 下没有"预置目标位置"这回事，改为把目标速度清零。
@@ -1642,8 +1959,8 @@ static void App_Joint_Adm_Step(void)
         }
         printf("[ADM] 已使能 0x%04lX\r\n", (unsigned long)v);
 
-        /* 使能这一刻位置被驱动器保持住，读到的才是真值，用它重设基准，
-         * 并立刻做一次完整换点把它钉成 PP 的目标。 */
+        /* 使能这一刻位置被驱动器保持住，读到的才是真值，用它重设基准；
+         * PP 下立刻换点把 0x607A 钉住，PV 下把 0x60FF 写 0。 */
         if (!Adm_Rd(OD_POSITION_ACTUAL, 0u, &v))
         {
             Adm_Fail("使能后读 0x6064 超时");
@@ -1690,8 +2007,8 @@ static void App_Joint_Adm_Step(void)
 
 #if (APP_JOINT_PVFC != 0u)
         /* 进 Operational 之后再确认一次目标速度为 0，然后才放开控制环。
-         * 此时 RPDO 已通，主循环每 10 ms 会用真实指令覆盖它，这一帧只是
-         * 保证"从静止开始"，不会带着上一轮的残留速度启动。 */
+         * 此时 RPDO 已通，TIM3 ISR 每 2 ms 会用真实速度指令覆盖它，这一帧
+         * 只是保证"从静止开始"，不会带着上一轮的残留速度启动。 */
         Adm_Wr(OD_TARGET_VELOCITY, 0u, 0u, 4u);
 #endif
 
@@ -1707,7 +2024,6 @@ static void App_Joint_Adm_Step(void)
         s_adm_print_t   = uwTick;
         s_adm_run_t0    = uwTick;
         s_adm_tpdo_lc   = Dev_Joint_TpdoPosCount();
-        s_adm_fdb_valid = 1u;                 /* 锚点已经可信 */
         s_adm_pos_home  = s_adm_pos_ref;      /* 软限位的绝对基准，之后不再动 */
 
 #if (APP_JOINT_FC != 0u)
@@ -1799,9 +2115,19 @@ static void App_Joint_Adm_Step(void)
         s_fc_ramp_tick = 0u;
 #endif
 
+#if (APP_JOINT_LAT != 0u)
+        Adm_Lat_Reset();
+        printf("[LAT] 延迟测试：静置 %u ms 后 0x60FF 阶跃 %.0f counts/s，%u 轮正反交替\r\n",
+               (unsigned)LAT_SETTLE_MS, (double)LAT_VEL, (unsigned)LAT_ROUNDS);
+        printf("[LAT] 0x6083 = %.0e -> 0 到 %.0f counts/s 是 %.1f ms 斜坡\r\n",
+               (double)LAT_PROF_ACC, (double)LAT_VEL,
+               (double)(LAT_VEL / (float)LAT_PROF_ACC * 1000.0f));
+#endif
         s_adm_run  = 1u;
         s_adm_step = ADM_STEP_RUN;
-#if (APP_JOINT_FC != 0u)
+#if (APP_JOINT_LAT != 0u)
+        printf("[LAT] 已启动：静置 %u ms 后开始，KEY0 随时停\r\n", (unsigned)LAT_SETTLE_MS);
+#elif (APP_JOINT_FC != 0u)
         /* 当前生效的重力矩模型：跑之前先核这一行，换负载忘了改宏会立刻看出来 */
         printf("[ADM] 重力模型 %s：R=%.3f N.m  零点 %.2f deg（deg_mech %+.2f）\r\n",
                (APP_GRAV_5KG != 0) ? "5kg" : "空载",
@@ -1825,13 +2151,17 @@ static void App_Joint_Adm_Step(void)
         printf("[ADM] jerk 限幅 = cN（固定 [-J,J]，论文里的对照组）J=%.0f\r\n", (double)JK_J);
 #endif
 #endif
-        printf("[ADM]   运行期每秒一行摘要；完整表格停机统一回放（%u ms 一行，最多 %u 行）\r\n",
-               (unsigned)FC_PRINT_MS, (unsigned)FC_LOG_N);
-        printf("[ADM]   回放列：t_ms | cmd | fdb | err | travel | F_cmd | F_meas | e_F | vel\r\n");
-        printf("[ADM]   每秒摘要末尾 I = 0x6078 实际力矩 [permil 额定]；[CAP] 的「电流」行就是它的 15Hz 高通 std\r\n");
+        printf("[ADM]   运行期每秒一行摘要；完整波形停机回放（%u ms 一行，最多 %u 行）\r\n",
+               (unsigned)(2u * (uint16_t)FC_LOG_DIV), (unsigned)FC_LOG_N);
+        printf("[ADM]   回放列：t_ms | F_mNm | err | fdb | travel | vel\r\n");
+        printf("[ADM]   每秒摘要末尾 I = 0x6078 实际力矩 [permil 额定]；[CAP] 的「电流」行是它的 15~20 Hz 带通 std\r\n");
         printf("[ADM]   travel = cmd - pos_ref，积分器把指令推出了多远（counts）\r\n");
 #if (APP_JOINT_PVFC != 0u)
+#if (PVFC_VEL_SRC == 0u)
         printf("[ADM]   vel = 速度指令 counts/s = Kp*(cmd-fdb)\r\n");
+#else
+        printf("[ADM]   vel = 速度指令 counts/s = d(pos_cmd)/dt\r\n");
+#endif
 #endif
         printf("[ADM]   F_cmd = KEY1 设定的期望出力；F_meas = 臂实际出力 = -(传感器-重力)\r\n");
         printf("[ADM]   e_F   = F_cmd - F_meas，你下多少 vs 臂出多少，归零才算追上\r\n");
@@ -1848,18 +2178,16 @@ static void App_Joint_Adm_Step(void)
             printf("[ADM]   实验一：K=%.2f N.m/rad，pd 全程不动，F_cmd 全程 0\r\n",
                    (double)(FC_K_STIFF * 83447.0f));
             printf("[ADM]   操作：手推末端 6 s（推飞、反复撞都行）-> 然后握住不动 4 s\r\n");
-            printf("[ADM]   11-21 实测：cN 位置 std 39.1 / cP 5.50 counts（7.1 倍），cP 已到噪声底\r\n");
-            printf("[ADM]   本轮判据：看【电流】那行（带通15-20Hz），cN/cP 能不能到 8.9 倍\r\n");
-            printf("[ADM]   位置那列已成立；F_meas 别再看（NJ70 隔着减速器，没有信号）\r\n");
+            printf("[ADM]   判据：cN / cP 的位置、滤波前力、电流 std 比值，对照论文 3.7 / 8.9 / 8.9\r\n");
 #endif
         }
         else
         {
             printf("[ADM]   当前 F_cmd = 0.0 N.m。挡块在 41 deg 以内都会自己找过去，再按 KEY1\r\n");
-            printf("[ADM]   注意：自由空间里它按 Ki*F_cmd 的速度前进"
+            printf("[ADM]   注意：自由空间里稳态速度 v = F_cmd/FC_MASS_B"
                    "（0.3 档 %.1f deg/s，1.0 档 %.1f deg/s），不是故障\r\n",
-                   (double)COUNT_TO_DEG(0.3f * FC_KI_POS),
-                   (double)COUNT_TO_DEG(1.0f * FC_KI_POS));
+                   (double)COUNT_TO_DEG(0.3f / FC_MASS_B),
+                   (double)COUNT_TO_DEG(1.0f / FC_MASS_B));
         }
 #else
         printf("[ADM] [ OK ] 控制环已启动，按键再按一次停机\r\n");
@@ -2035,6 +2363,10 @@ void App_Joint_Adm_Stop(void)
 
     if (was_run != 0u)
     {
+#if (APP_JOINT_LAT != 0u)
+        printf("[ADM] 延迟测试：RPDO 速度帧 成功 %lu 次 / 失败 %lu 次（没进递推）\r\n",
+               (unsigned long)s_pvfc_txok, (unsigned long)s_pvfc_txbad);
+#else
 #if (APP_JOINT_PVFC != 0u)
         printf("[ADM] 递推 %lu 拍(%u Hz) / RPDO 速度帧 成功 %lu 次 / 失败 %lu 次\r\n",
                (unsigned long)s_adm_beat, (unsigned)(ADM_ISR_HZ / ADM_SUB),
@@ -2063,7 +2395,7 @@ void App_Joint_Adm_Stop(void)
         printf("[ADM] 净漂移 %+ld counts (%.3f deg)\r\n",
                (long)(s_adm_pos_fdb - s_adm_pos_home),
                (double)COUNT_TO_DEG(s_adm_pos_fdb - s_adm_pos_home));
-#if (APP_JOINT_FC != 0u)
+#if ((APP_JOINT_FC != 0u) && (APP_JOINT_LAT == 0u))
         printf("[ADM] 力控：F_cmd = %+.2f N.m，停机前实测 %+.3f N.m，偏差 %+.2f N.m\r\n",
                (double)s_fc_tau_cmd, (double)s_fc_tau_meas, (double)(s_fc_tau_cmd - s_fc_tau_meas));
         Adm_CapReport();
@@ -2080,6 +2412,7 @@ void App_Joint_Adm_Stop(void)
         printf("[ADM]   分段：>=100 counts %lu 段 / 20~100 %lu 段 / 3~20 %lu 段\r\n",
                (unsigned long)s_back_big, (unsigned long)s_back_mid, (unsigned long)s_back_sml);
 #endif
+#endif   /* APP_JOINT_LAT != 0 */
         App_NJ70_ComReport();   /* RS485 通信健康度：坏帧率 */
     }
 
@@ -2101,7 +2434,8 @@ uint8_t App_Joint_Adm_IsBusy(void)
 }
 /* =====================================================================
  *  六、主循环任务
- *  启动阶段 20 ms 一步，运行阶段 ADM_STR_MS 一拍：取 TPDO -> 换点 -> 看门狗 -> 打印
+ *  启动阶段 20 ms 一步；运行阶段每圈取 TPDO，ADM_STR_MS(40 ms) 跑看门狗和打印，
+ *  PP 换点也在这里，PV 发帧在 TIM3 ISR。
  * ===================================================================== */
 void App_Joint_Adm_Task(void)
 {
@@ -2134,8 +2468,7 @@ void App_Joint_Adm_Task(void)
      * TPDO1 是 2 ms 一帧，以前只在 40 ms 节拍里取，位置实际只有 25 Hz，
      * 连带重力补偿、跟随误差看门狗、err 打印全被钉在 25 Hz。
      * 这里提到节流之前：主循环一圈 1~2 ms，位置基本跟得上 TPDO 帧率。
-     * 只有一次 volatile 计数比较 + 合理性判断，不碰 SDO、不阻塞。
-     * 注意 Adm_PosAccept 里用 uwTick 算允许跳变，主循环里 uwTick 正常走。 */
+     * 只有一次 volatile 计数比较，不碰 SDO、不阻塞。 */
     Adm_PollTpdo();
 
 #if (APP_JOINT_PVFC != 0u)
@@ -2179,7 +2512,8 @@ void App_Joint_Adm_Task(void)
     }
 #else
     /* ---- 3a. PV 下这里什么都不做 ----
-     * 速度帧由 2c 段按 ISR 节拍发，不走 SDO，40 ms 节拍只剩看门狗和打印。 */
+     * 速度帧由 TIM3 ISR 按 500 Hz 发（见 App_Joint_Adm_Isr），不走 SDO，
+     * 40 ms 节拍只剩看门狗和打印。 */
 #endif
 
     /* ---- 静态保持自检到期：把环交还给导纳 ---- */
@@ -2223,20 +2557,27 @@ void App_Joint_Adm_Task(void)
                 App_Joint_Adm_Stop();
                 return;
             }
-            printf("[ADM] 运行中状态字 0x%04X -> 0x%04X\r\n",
-                   (unsigned)s_adm_sw_last, (unsigned)s_adm_sw);
+            /* PV 下 bit10/12/13 是模式相关位（目标到达 / 速度非零 / 跟随误差），
+             * 速度过零就自己翻，实测一串 0x1637 <-> 0x0637 全是这个，不是故障。
+             * 只有其它位变了才当事件打。 */
+            if (((s_adm_sw ^ s_adm_sw_last) & 0xCBFFu) != 0u)
+            {
+                printf("[ADM] 运行中状态字 0x%04X -> 0x%04X\r\n",
+                       (unsigned)s_adm_sw_last, (unsigned)s_adm_sw);
+            }
             s_adm_sw_last = s_adm_sw;
         }
     }
 
-    /* 重力矩已在 ISR 每拍算好（100 Hz）。这里不再重复计算，
+    /* 重力矩已在 ISR 每拍算好（500 Hz）。这里不再重复计算，
      * 否则 40 ms 才刷一次，又把刚提上去的更新率拉回 25 Hz。 */
 
     /* ---- 看门狗 1：外力矩 ----
      * NJ70 夹在关节与连杆之间，读的是关节输出轴作用在连杆上的力矩，
-     * 里面包含驱动器自己的出力。所以阈值放到 12 N.m 并且要连续 10 拍。 */
+     * 里面包含驱动器自己的出力。阈值用 ADM_TAU_LIMIT：力控 FC_TAU_MAX=8 N.m
+     * （目标 0.3~2.0），零力顺应 ADM_TAU_STOP=20 N.m；主节拍 40 ms 连续
+     * ADM_TAU_STOP_CNT=10 拍（400 ms）才停。 */
     te = torque - s_adm_tau_grav;
-    /* 力控模式阈值是 FC_TAU_MAX(8)，目标是 0.3~2.0；零力顺应仍是 20 */
     if (te > ADM_TAU_LIMIT || te < -ADM_TAU_LIMIT)
     {
         if (s_adm_tau_cnt < 200u) s_adm_tau_cnt++;
@@ -2260,7 +2601,7 @@ void App_Joint_Adm_Task(void)
         return;
     }
 
-    /* ---- 看门狗 3：跟随误差（连续 3 拍）---- */
+    /* ---- 看门狗 3：跟随误差（主节拍 40 ms 下连续 3 拍 = 120 ms）---- */
     err = (int32_t)s_adm_pos_tgt - s_adm_pos_fdb;   /* 驱动器真正感受到的偏差 */
     if (err > ADM_FOLLOW_ERR_MAX || err < -ADM_FOLLOW_ERR_MAX)
     {
@@ -2280,8 +2621,8 @@ void App_Joint_Adm_Task(void)
 #if (APP_JOINT_FC != 0u)
     /* ---- 看门狗 4：找不到挡块 ----
      * 力控的本质是"力不够就往前挪"，没有挡块时误差恒等于 F_cmd，
-     * 积分器会以 Ki*F_cmd 的速度一直爬（实测 0.3 N.m -> 0.45 deg/s，
-     * 与理论一分不差）。以前靠 FC_DELTA_MAX 无声卡死，看不出为什么不动。
+     * 积分器会一直往前爬（K=0 时稳态速度 v = F_cmd/FC_MASS_B，0.3 N.m -> 34 deg/s）。
+     * 以前靠 FC_DELTA_MAX 无声卡死，看不出为什么不动。
      * 现在明确停机并报出"走了多远、力是多少"。 */
     if (s_adm_hold == 0u)
     {
@@ -2301,9 +2642,12 @@ void App_Joint_Adm_Task(void)
     }
 
     /* ---- 力控波形：2026-12-11 挪到 Adm_Solve100 里按拍存 ----
-     * 这里原来存 s_fc_log，被上面 ADM_STR_MS = 40 ms 的节流卡成 25 Hz、
-     * 再被 FC_PRINT_MS 卡成 5 Hz。现在一行都不写，只留下面的每秒摘要。 */
+     * 这里原来存 s_fc_log，被上面 ADM_STR_MS = 40 ms 的节流卡成 25 Hz。
+     * 现在一行都不写，只留下面的每秒摘要。 */
 
+#if (APP_JOINT_LAT != 0u)
+    Adm_Lat_Task();
+#else
     if ((uwTick - s_adm_live_t) >= FC_LIVE_MS)
     {
         s_adm_live_t = uwTick;
@@ -2317,6 +2661,7 @@ void App_Joint_Adm_Task(void)
                (int)Dev_Joint_TpdoGetCur(),
                (unsigned long)s_pvfc_txok);
     }
+#endif
 #else
     /* ---- 定期打印（500 ms）---- */
     if ((uwTick - s_adm_print_t) >= 500u)

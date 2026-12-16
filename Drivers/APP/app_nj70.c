@@ -39,15 +39,10 @@
  * 50~500 Hz，不是把噪声放进力环。延迟顺带从 8.3 ms 降到 0.83 ms。 */
 #define NJ70_LPF_ALPHA      0.1135f
 
-/* 值域门 = 物理量程 +/-5 加 10%。原先写 20，等于放行 4 倍量程的读数：
- * 实测单帧 |tau| 到过 7.98 N.m，全部被放进了低通。 */
-#define NJ70_TQ_ABS_MAX     5.5f
-
-/* 单帧跳变上限 [N.m]。主动上传后是 1 ms 一帧，原来是 10 ms。
- * 门限仍取 1.5：挡的是 7~8 N.m 的撞块冲击和传感器毛刺，
- * 真实信号 1 ms 内变化在 1 N.m 量级，不会误钳。
- * 不钳就会让 500 Hz 纯积分器一拍退十几 counts，几拍就是 150~200 counts 的回弹。 */
-#define NJ70_TQ_STEP_MAX    1.5f
+/* 传感器量程 ±25 N.m（2026-12-16 确认）。原来的 ±5.5 值域门和 1.5 N.m/帧
+ * 跳变限幅都是按 "±5 量程" 人为加的，实测把手推的真实 5.93 N.m 当超量程丢掉、
+ * 42 帧真实冲击被钳住，两个都删了。
+ * 只留 NaN/Inf 一道：非法浮点进低通会把整条力信号染成 NaN。 */
 
 /* ---- 诊断用的 15 Hz 高通系数（2026-11-21 随采样率重算）----
  * 论文 Mae & Kikuuwe 2024 的判据是力信号的 15 Hz 高通标准差。
@@ -66,7 +61,7 @@ uint8_t tx_buffer[MAX_TX_BUFFER_SIZE];
 uint8_t rx_buffer[MAX_RX_BUFFER_SIZE];
 _Bool   torque_first_flag = 0;      /* 1 = 已收到第一帧有效力矩 */
 float   torque = 0.0f;                  /* 已一阶低通，力控吃这个 */
-float   torque_raw = 0.0f;              /* 滤波前（已过单帧跳变钳位），只做诊断 */
+float   torque_raw = 0.0f;              /* 滤波前原始读数，只做诊断 */
 float   torque_after_comp = 0.0f;
 float   torque_raw_after_comp = 0.0f;   /* 滤波前的外力矩，只做诊断 */
 
@@ -91,14 +86,10 @@ static uint32_t nj70_sync_skip = 0u;       /* 帧头对不上，滑过几个字节 */
  * 目的：定位"自由空间里位置偶发停顿/回弹"到底是不是 RS485 坏帧造成的。
  * 四个错误计数全为 0 而位置仍然抽动 -> 问题不在这一环，回头查 TPDO / 主循环时序。
  * 由 App_NJ70_ComReport() 在停机时打印。 */
-uint32_t nj70_ok_cnt    = 0u;   /* 通过全部检查的帧数 */
-uint32_t nj70_len_bad   = 0u;   /* 帧长 != 7：半帧 / 两帧拼接 / 噪声帧 */
-uint32_t nj70_hdr_bad   = 0u;   /* 帧头不是 01 06 */
-uint32_t nj70_crc_bad   = 0u;   /* 和校验不过 */
-uint32_t nj70_range_bad = 0u;   /* 读数越界或 NaN */
-uint32_t nj70_nan_cnt  = 0u;   /* 单帧读数 NaN：传感器吐了非法浮点 */
-float    nj70_tq_pk     = 0.0f;  /* 单帧原始读数 |tau|，在值域判定之前记 */
-uint32_t nj70_step_lim  = 0u;    /* 单帧跳变被限幅次数 */
+uint32_t nj70_ok_cnt    = 0u;   /* 通过帧头 + CRC 的帧数 */
+uint32_t nj70_crc_bad   = 0u;   /* CRC16 校验不过（帧头对不上的字节记在 nj70_sync_skip） */
+uint32_t nj70_nan_cnt  = 0u;   /* 单帧读数 NaN/Inf：传感器吐了非法浮点 */
+float    nj70_tq_pk     = 0.0f;  /* 单帧原始读数 |tau| */
 uint32_t nj70_idle_evt  = 0u;    /* Size=0 的空 IDLE 事件，不算坏帧 */
 
 /* ---- 滤波前力信号的 15 Hz 高通统计（2026-11-20）----
@@ -109,9 +100,9 @@ static float    s_diag_hp_sum2 = 0.0f;   /* sum(y^2) */
 static uint32_t s_diag_hp_n    = 0u;     /* 参与统计的拍数 */
 
 /* ---- 把环形缓冲里的完整帧全部解出来 ----
- * 校验全部沿用原来的四道闸：帧头 / ADD8 / 值域 / 单帧跳变。
- * 区别是帧头从 01 06 换成 20 4E，长度固定 7，并且失败时只滑 1 字节，
- * 这样丢过字节也能靠滑动窗口重新对齐。 */
+ * 主动上传帧固定 8 字节：帧头 20 4E + 大端 float + CRC16。
+ * 只校验帧头和 CRC16，外加非法浮点（NaN/Inf）跳过；不设量程、不设跳变门限。
+ * 帧头 / CRC 失败都只滑 1 字节，丢过字节也能靠滑动窗口重新对齐。 */
 static void NJ70_ParseRing(void)
 {
 	int32_t pos = 0;
@@ -160,50 +151,21 @@ static void NJ70_ParseRing(void)
 		s_ring_rd += NJ70_FRAME_SIZE;
 		nj70_ok_cnt++;
 
-		/* 先记真实峰值，再判收不收。顺序不能反：门限 5.5 之后会挡住 7.98，
-		 * 峰值记在门限后面就永远看不到真实冲击有多大了。
-		 * 2026-11-21：原来这里把 ta 封在 NJ70_TQ_ABS_MAX*2 = 11.0，于是报表
-		 * 永远打 "11.000" —— 那不是读数，是显示上限；真实冲击是 11 还是 1e5
-		 * 看不出来，NaN 也和超量程混在一起。现在只防 Infinity 撑爆打印，
-		 * NaN 单独计数。 */
-		if (tq != tq)
+		/* NaN / Inf 跳过；量程和单帧跳变都不拦，真实读数原样进环。 */
+		if (!(tq > -1.0e6f) || !(tq < 1.0e6f))
 		{
 			nj70_nan_cnt++;
-			if (nj70_tq_pk < 1.0e6f) { nj70_tq_pk = 1.0e6f; }   /* 1e6 = 出现过 NaN 的记号 */
+			if (nj70_tq_pk < 1.0e6f) { nj70_tq_pk = 1.0e6f; }   /* 1e6 = 出现过非法浮点的记号 */
+			continue;
 		}
-		else
 		{
 			float ta = (tq < 0.0f) ? -tq : tq;
-			if (ta > 1.0e6f) ta = 1.0e6f;
 			if (ta > nj70_tq_pk) nj70_tq_pk = ta;
-		}
-
-		/* 值域 / NaN */
-		if (!(tq > -NJ70_TQ_ABS_MAX) || !(tq < NJ70_TQ_ABS_MAX))
-		{
-			nj70_range_bad++;
-			continue;
 		}
 
 		if (torque_first_flag == 1)
 		{
-			/* 单帧跳变限幅。原来按 10 ms 一帧定的 1.5 N.m，
-			 * 现在 1 ms 一帧仍然用 1.5：挡的是 8 N.m 级毛刺，
-			 * 真实冲击 1 ms 内也就 1 N.m 量级，不会误钳。 */
-			float d = tq - torque;
-
-			if (d > NJ70_TQ_STEP_MAX)
-			{
-				tq = torque + NJ70_TQ_STEP_MAX;
-				nj70_step_lim++;
-			}
-			if (d < -NJ70_TQ_STEP_MAX)
-			{
-				tq = torque - NJ70_TQ_STEP_MAX;
-				nj70_step_lim++;
-			}
-
-			torque_raw = tq;    /* 钳位后、滤波前，诊断用 */
+			torque_raw = tq;
 			torque     = Com_LowPass_Filter(NJ70_LPF_ALPHA, tq, torque);
 		}
 		else
@@ -309,24 +271,18 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
  * ===================================================================== */
 void App_NJ70_ComReport(void)
 {
-	uint32_t len_bad = nj70_len_bad;
-	uint32_t crc_bad = nj70_crc_bad;
-	uint32_t rng_bad = nj70_range_bad;
-	uint32_t bad     = len_bad + crc_bad + rng_bad;
-	uint32_t tot     = nj70_ok_cnt + bad;   /* hdr_bad 已并入 nj70_sync_skip */
+	uint32_t bad     = nj70_crc_bad;
+	uint32_t tot     = nj70_ok_cnt + bad;
 	uint32_t idle    = nj70_idle_evt;
 
 	printf("[NJ70] 通信检查 总帧 %lu / 有效 %lu / 坏帧 %lu\r\n",
 	       (unsigned long)tot, (unsigned long)nj70_ok_cnt, (unsigned long)bad);
-	printf("[NJ70]   帧长错 %lu   校验错 %lu   超量程 %lu   DMA 绕圈 %lu\r\n",
-	       (unsigned long)len_bad,
-	       (unsigned long)crc_bad, (unsigned long)rng_bad, (unsigned long)idle);
-	printf("[NJ70]   单帧读数峰值 |tau| = %.3f N.m（量程 ±5，丢弃门 %.1f）\r\n",
-	       (double)nj70_tq_pk, (double)NJ70_TQ_ABS_MAX);
-	printf("[NJ70]   NaN %lu 帧（>0 = 传感器吐了非法浮点，不是超量程；峰值里的 1e6 就是它）\r\n",
+	printf("[NJ70]   校验错 %lu   DMA 绕圈 %lu\r\n",
+	       (unsigned long)bad, (unsigned long)idle);
+	printf("[NJ70]   单帧读数峰值 |tau| = %.3f N.m（传感器量程 ±25，不做值域/跳变限幅）\r\n",
+	       (double)nj70_tq_pk);
+	printf("[NJ70]   NaN/Inf %lu 帧（跳过不进环；峰值里的 1e6 就是它）\r\n",
 	       (unsigned long)nj70_nan_cnt);
-	printf("[NJ70]   单帧跳变限幅 %lu 次（门 %.1f N.m/帧，超出按门钳住不丢）\r\n",
-	       (unsigned long)nj70_step_lim, (double)NJ70_TQ_STEP_MAX);
 	printf("[NJ70]   主动上传 %lu Hz：环形溢出 %lu 次，帧头重同步滑过 %lu 字节\r\n",
 	       (unsigned long)NJ70_UPLOAD_HZ, (unsigned long)nj70_ring_ovf,
 	       (unsigned long)nj70_sync_skip);
@@ -365,13 +321,9 @@ void App_NJ70_ComReport(void)
 
 	/* 打完清零：下次启动重新统计，避免像 s_pvfc_txok 那样跨轮累计 */
 	nj70_ok_cnt    = 0u;
-	nj70_len_bad   = 0u;
-	nj70_hdr_bad   = 0u;
 	nj70_crc_bad   = 0u;
-	nj70_range_bad = 0u;
 	nj70_nan_cnt   = 0u;
 	nj70_tq_pk     = 0.0f;
-	nj70_step_lim  = 0u;
 	nj70_idle_evt  = 0u;
 	nj70_ring_ovf  = 0u;
 	nj70_sync_skip = 0u;

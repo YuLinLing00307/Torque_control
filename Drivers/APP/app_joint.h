@@ -8,7 +8,7 @@
  *
  * TIM3 1 kHz ISR --每 2 拍--> 导纳递推 500 Hz，只算 vel_cmd，2 ms 发一帧 RPDO
  * TPDO1 2 ms    读回 0x6041 状态字、0x6064 实际位置、0x6078 电流
- * RS485 20 Hz   读 NJ70 力矩，零阶保持后喂导纳环
+ * RS485 1000 Hz 主动上传读 NJ70 力矩（一阶低通 19 Hz）后喂导纳环
  * PP 换点只在 PVFC = 0 时用，0x0F -> 0x607A -> 0x3F 三帧 SDO，40 ms 一点
  *
  * ISR 里只做递推和发 RPDO，不要碰 SDO、printf、HAL_Delay。
@@ -113,7 +113,7 @@
 /* 外力矩保护 N.m。传感器满量程 25，正常一推 11~12；
  * 原值 12 余量只剩 0.7，一使劲就跳闸，停机后目标钉死，完全推不动 */
 #define ADM_TAU_STOP        (20.0f)
-#define ADM_TAU_STOP_CNT    (10u)                   /* 连续 10 拍(100 ms)才停 */
+#define ADM_TAU_STOP_CNT    (10u)                   /* 主节拍 40 ms 下连续 10 拍(400 ms)才停 */
 
 /* 力矩方向：传感器读到的是"关节作用在连杆上"的力矩，关节受力相反 */
 #define ADM_TAU_SIGN        (-1.0f)
@@ -128,12 +128,13 @@
 #define ADM_SELFTEST_MS     (2000u)
 
 /* =====================================================================
- *  四、力控模式（K = 0 纯积分）
+ *  四、力控模式（二阶导纳 + 力误差积分）
  *
- *      pos_cmd = pos_ref + Ki_pos * INT(F_cmd - tau_out) dt
+ *      M*d'' + B*d' + K*d = F_cmd - tau_out,   d = pos_cmd - pos_ref
+ *      后向欧拉离散见 app_joint.c 的式 (3.2)，pos_cmd = pos_ref + d
  *
- *  K 取 0：K 是位置回正弹簧，顶住挡块时力误差被位置偏移吸收，同一条指令
- *  在挡块不同位置出力能差 3 倍；K 叠在积分上还会慢振荡。
+ *  K=0 时退化成纯积分，稳态速度 v = f/B；当前论文实验一取 K = 1 N.m/rad
+ *  （FC_K_STIFF）：K 是回正弹簧，手推位移 f/K，pd 固定时靠它把臂拉回原位。
  *
  *  APP_JOINT_FC = 0 时整段不编译，回到零力顺应版本。
  * ===================================================================== */
@@ -142,26 +143,12 @@
 
 #if (APP_JOINT_FC != 0u)
 
-/* 位置积分增益 [counts/(N.m*s)]：1 N.m 误差 -> 每秒挪 142857 counts = 98 deg。
- *
- * 2026-11-21 改。原来 2000，等效 B = 5e-4 N.m.s/count = 0.728 N.m.s/deg，
- * 是论文 8.73e-3 N.m.s/deg 的 83 倍，1 N.m 手劲只给 1.37 deg/s，臂推不动，
- * 加速度建立不起来，jerk 限幅没有活干。
- * 142857 等效 B = 7.0e-6 N.m.s/count = 1.02e-2 N.m.s/deg，论文的 1.17 倍，
- * 和 ADM_PRESET=1 的 ADM_B 同值，ADM 支路本来就对，力控支路之前没跟上。
- *
- * F_cmd != 0 时自由推进速度 = Ki*F_cmd，2 N.m 到 285714 counts/s，196 deg/s，
- * 远超 FC_DELTA_MAX 的行程，撞挡块会硬顶软限位。跑论文用 F_cmd = 0（KEY1 第 0 档）。 */
-#define FC_KI_POS           (142857.0f)
-
-/* 二阶导纳的质量项。等效阻尼 B = 1/FC_KI_POS = 7.0e-6 N.m.s/count，
- * 稳态速度 v = f/B 只由 B 定。再串一个质量 M = FC_M_RATIO*B，把"速度 = Ki*力"
- * 改成"加速度 = (力 - B*速度)/M"。区别在力噪声去哪：纯积分里 v 直接等于 Ki*f，
- * 力一抖速度立刻抖；二阶里力噪声只进加速度，被 M 压掉两个数量级。
- * 0.05 是 11-19 定的，配接触刚度 3.56e-3 时 zeta 0.53 -> 0.84。 */
-#define FC_M_RATIO          (0.05f)
-
 /* Mae 2024 参数，Sec. 4.2/4.3，实验一和实验二共用同一套 M/B/K
+ *
+ * 稳态关系：B = FC_MASS_B = 5.99e-6 N.m.s/count（论文 0.5 N.m.s/rad），
+ * K = FC_K_STIFF = 1.198e-5 N.m/count（论文 1 N.m/rad），M/B = 0.125 s。
+ * K=0 时自由推进稳态速度 v = f/B：1 N.m -> 166,945 counts/s = 114.6 deg/s。
+ * 二阶里的 M 把力噪声挡在加速度层，不再直接变成速度噪声。
  *
  * 力测点在减速器输出端，量到的是臂自身惯性 F_meas = -J_arm*alpha，导纳环看到
  * 的等效质量是 (M - J_arm)。M 小于 J_arm 时二阶项变号，位移单调发散：
@@ -185,7 +172,7 @@
 #ifndef FC_RAMP_EN
 /* 2026-11-21 17:50 实验一：斜坡关掉，pd 全程不变，F_cmd 全程 0。
  * K=1 保留，这是论文实验一的配置，握死后靠 K 拉回 pd。要回实验二改回 1u。 */
-#define FC_RAMP_EN          (1u)  /* 2026-12-09 实验二：pd 以 0.573 deg/s 推进 */
+#define FC_RAMP_EN          (0u)  /* 2026-12-16 实验一：pd 固定；做实验二改回 1u */
 #endif
 #define FC_RAMP_DIR         (+1)
 #define FC_RAMP_DPS         (0.573f)        /* paper pd_dot = 0.01 rad/s */
@@ -194,7 +181,7 @@
 
 /* 波形缓存窗口 FC_LOG_MODE：1 静态段（|F| 连续 200 ms 超 FC_LOG_TRIG_F 才触发）、
  * 2 反向段（vel 指令过零）、3 全程。
- * FC_LOG_DIV 抽点：1=500 Hz、10=50 Hz、20=100 Hz。
+ * FC_LOG_DIV 抽点（500 Hz 递推，采样率 = 500/FC_LOG_DIV）：1=500、2=250、10=50、20=25 Hz。
  * 旧版 200 ms 一行就是 5 Hz，1.7 Hz 一个周期只剩 2.9 点，周期量不准，废了。 */
 #ifndef FC_LOG_MODE
 #define FC_LOG_MODE         (1u)
@@ -223,7 +210,7 @@
 
 /* 过载保护 [N.m] = 8。力控目标 0.3~2.0，5 kg 手推峰值 4~6，8 只在真失控时动。
  * 位置指令早就在 FC_DELTA_MAX 钉住了，K=6 时 4.5 N.m 就顶满行程，那不是故障。
- * 连续 ADM_TAU_STOP_CNT = 10 拍（100 ms）超限才停，单帧尖峰不打断。历史 3 -> 5 -> 8。 */
+ * 连续 ADM_TAU_STOP_CNT = 10 个主节拍（40 ms/拍，共 400 ms）超限才停，单帧尖峰不打断。历史 3 -> 5 -> 8。 */
 #define FC_TAU_MAX          (8.0f)
 
 
@@ -241,10 +228,7 @@
 /* KEY1 力矩档位数。第 0 档必须是 0，启动后不加力，靠 KEY1 一档一档加上去 */
 #define FC_CMD_NUM          (5u)
 
-/* 运行期打印周期 [ms]。力环建立 0.5~1 s，200 ms 够看趋势 */
-#define FC_PRINT_MS         (200u)
-
-/* 运行期力矩保护阈值：力控用 3 N.m，目标 0.3~1.5；零力顺应仍用 20 */
+/* 运行期力矩保护阈值：力控用 FC_TAU_MAX = 8.0 N.m（目标 0.3~2.0）；零力顺应用 ADM_TAU_STOP = 20 N.m */
 #define ADM_TAU_LIMIT       (FC_TAU_MAX)
 #else
 #define ADM_TAU_LIMIT       (ADM_TAU_STOP)
@@ -265,12 +249,12 @@
  *  力环不动，只把输出从绝对位置目标 0x607A 换成速度指令 0x60FF，
  *  驱动器那一段延迟从 91 ms 降到 2.5 ms。
  *
- *      vel_cmd = PVFC_KP_SERVO * (pos_cmd - pos_fdb)   [counts/s]   VEL_SRC = 0
- *      vel_cmd = d(pos_cmd)/dt                          [counts/s]   VEL_SRC = 1，当前
+ *      vel_cmd = PVFC_KP_SERVO * (pos_cmd - pos_fdb)   [counts/s]   VEL_SRC = 0，当前
+ *      vel_cmd = d(pos_cmd)/dt                          [counts/s]   VEL_SRC = 1
  *
- *  VEL_SRC = 0 没法直接对 pos_cmd 差分：顶挡块稳态 pos_cmd 几乎不涨，差分接近 0，
- *  速度环不出力，力会掉。(pos_cmd - pos_fdb) 才是 PP 下驱动器位置环看到的那个
- *  err，拿它当速度指令才维持得住。
+ *  VEL_SRC = 0 把位置误差当速度指令，顶死挡块时 err 会累积（实验二的 windup）；
+ *  VEL_SRC = 1 对 pos_cmd 求导，位置不进环路，但依赖 pd 在走（FC_RAMP_EN=1），
+ *  否则 delta 被 K 拉平、差分≈0，速度环不出力。取舍见 PVFC_VEL_SRC 注释。
  * ===================================================================== */
 
 #ifndef APP_JOINT_PVFC
@@ -282,8 +266,8 @@
  *   TPDO 1 + 递推量化 5 + 发送 1.5 + CAN 0.5 + 驱动器速度环 2.5 + 回传 1
  *   = 平均 11.5 ms，最坏 19 ms
  * 按 Kp*Td < pi/2：200*19 ms = 3.80 超 142%，实测自激 21.7 Hz；
- * 60*19 ms = 1.14，余量 38%。还要往上抬先把递推提到 500 Hz，Td 约 6.5 ms，
- * 临界 Kp 240。 */
+ * 60*19 ms = 1.14，余量 38%。递推已是 500 Hz；Kp=60 时位置抖动已到硬件
+ * 噪声底，不要再往下降。 */
 #define PVFC_KP_SERVO       (60.0f)
 
 /* 速度指令上限 [counts/s] = 125000，与 JK_V 同值，论文 V = 1.5 rad/s。
@@ -298,9 +282,10 @@
  * 加 1 的原因：顶死挡块时 pos_cmd 一路超前，err 会从 1.67 counts 累积到 967
  * counts（实验二 12-09 第 1 轮），速度指令跟着涨，弹开一轮比一轮大。改成求导后
  * 指令幅值由力定，不再随 err 累积。代价是位置不再闭环。
- * 实验一握死 K=1 无斜坡、实验三 K=0 手拖，这两组继续用 0。 */
+ * 实验一握死 K=1 无斜坡、实验三 K=0 手拖，这两组用 0；VEL_SRC=1 必须配
+ * FC_RAMP_EN=1（pd 不走，差分≈0，速度环不出力）。 */
 #ifndef PVFC_VEL_SRC
-#define PVFC_VEL_SRC        (1u)
+#define PVFC_VEL_SRC        (0u)          /* 2026-12-16 实验一：回 Kp*(pos_cmd-pos_fdb) */
 #endif
 
 /* PV 下不做静态保持自检：vel=0 时电机不出力，臂会被重力拉走，
@@ -311,13 +296,42 @@
 #endif
 
 /* =====================================================================
+ *  四之二点五、响应延迟测试（APP_JOINT_LAT = 1）
+ *
+ *  不进力控递推：走完启动流程后直接给 0x60FF 打速度阶跃，看 0x6078 电流
+ *  和 0x6064 位置隔多少拍才开始动。测的是"指令发出 -> 驱动器响应"，
+ *  不含 NJ70 传感器，也不含导纳。只跟 PVFC = 1 搭配用；测完改回 0。
+ * ===================================================================== */
+#ifndef APP_JOINT_LAT
+#define APP_JOINT_LAT       (0u)
+#endif
+
+#if (APP_JOINT_LAT != 0u)
+#define LAT_VEL             (15000.0f)  /* 阶跃速度 counts/s = 10.3 deg/s */
+#define LAT_PROF_ACC        (30000000u) /* 延迟测试专用：0->LAT_VEL 只要 0.5 ms，边沿近似阶跃 */
+#define LAT_ROUNDS          (8u)        /* 正反交替，位置不往一边跑 */
+#define LAT_SETTLE_MS       (1000u)     /* 使能后先静置 1 s 再打阶跃 */
+#define LAT_PRE_MS          (400u)      /* 每轮阶跃前静置，末 40 ms 采电流基线 */
+#define LAT_STEP_MS         (100u)      /* 阶跃保持 100 ms，走 1500 counts = 1.03 deg */
+#define LAT_GAP_MS          (400u)      /* 回 0 后等停稳 */
+#define LAT_RD_MS           (LAT_PRE_MS + LAT_STEP_MS + LAT_GAP_MS)
+#define LAT_BASE_N          (40u)       /* 基线采样拍数 */
+#define LAT_POS_THR         (30)        /* 位置判据 counts；静止噪声 std 6 */
+#define LAT_WIN_POST        (140u)      /* 末轮逐拍打印到注入后多少 ms */
+#endif
+
+#if (APP_JOINT_LAT != 0u) && ((APP_JOINT_PVFC == 0u) || (APP_JOINT_FC == 0u))
+#error "APP_JOINT_LAT 只在 PVFC=1 且 FC=1 下编"
+#endif
+
+/* =====================================================================
  *  四之三、jerk 限幅（Mae & Kikuuwe, JRM 2024, 36(2):483-493）
  *
  *  限的是位置指令的三阶导数，不是力矩也不是速度。上限随加速度走：
  *  加速度大就压小，压掉高频振动；加速度小就放开，免得低频大幅摆动。
  *
- *  串在二阶导纳输出之后、软限位之前。M = 0 时导纳退化成纯积分
- *  q_k = q_{k-1} + (T/B)*f，T/B = 1/FC_KI_POS，限幅只是在它输出上加一段投影，
+ *  串在二阶导纳输出之后、软限位之前。M=K=0 时导纳退化成纯积分
+ *  q_k = q_{k-1} + (T/B)*f，T/B = ADM_DT/FC_MASS_B，限幅只是在它输出上加一段投影，
  *  力环增益一点没动，不咬住时和不限幅逐位一致。
  *
  *  APP_JOINT_JERKLIM = 0 关，只剩 FC_DELTA_STEP 限单拍跳变
@@ -329,8 +343,9 @@
  * ===================================================================== */
 
 #ifndef APP_JOINT_JERKLIM
-/* 1=cP / 2=cN / 0=关。2026-11-21 20:00 实验一：先跑 cN(2)，跑完改 1 再跑 cP。 */
-#define APP_JOINT_JERKLIM      (2u)
+/* 1=cP / 2=cN / 0=关。当前 = 1（cP）；12-09 实验一定稿那轮用的是 2（cN），
+ * 复现时按需切换。 */
+#define APP_JOINT_JERKLIM      (1u)
 #endif
 
 #if (APP_JOINT_JERKLIM != 0u)
@@ -344,10 +359,6 @@
 #define JK_JS               (41700000.0f)   /* Js = 500；a=0 时 jt = Js/(1+H*T) = 5.96e6 */
 #define JK_H                (3000.0f)       /* H；H*T = 6，式 (32) 要求 >= 1/JK_P */
 #define JK_P                (0.015f)        /* P；式 (32) 要求 >= JK_A/JK_J - T = 0.0147 */
-/* 振动统计窗口 [拍]：100 拍 = 1 s。停机时对最后这么长一段做高通 15 Hz 标准差，
- * 这就是论文 Table 3/4 的判据，用来对比 cP / cN。 */
-#define JK_CAP_N            (100u)
-
 #endif
 
 /* 采集缓存拍数 1400 = 2.8 s @500 Hz，覆盖论文实验二 2.4 s 的统计窗。
@@ -390,7 +401,7 @@ uint8_t App_Joint_Adm_GetGain(void);                /* 0..2 */
  *  电机不使能，人手拨 L 臂，每 APP_HPRINT_MS 打一行绝对编码器位置和原始力矩。
  *  打绝对 counts 不打相对零位：s_pos0 是 PP 扫描启动那刻读的，上电位置一变
  *  角度就整体偏掉。
- *  tau_raw 不扣重力，是钳位后、滤波前的值，认这一列；tau_filt 用来对照差多少。
+ *  tau_raw 不扣重力，是滤波前的原始值，认这一列；tau_filt 用来对照差多少。
  * ===================================================================== */
 
 #ifndef APP_JOINT_HANDPRINT
@@ -410,14 +421,15 @@ void App_Joint_HandPrint_Task(void);
 
 /* 重力矩补偿参数 tau_g(th) = a*cos(th) + b*sin(th) + c，th = POS_TO_RAD(0x6064)
  * 等效写法 tau_g = R * sin(th - th0)：
- *   R 重力矩幅值，th0 是重力矩 = 0 的绝对角，与 APP_ZERO_CNT 相差 150.787 deg。
+ *   R 重力矩幅值，th0 是重力矩 = 0 的绝对角。
  *
- * 2026-11-27 17:00 换成 5 kg 版，PV 三档匀速 671 点，C 固定 0，最小二乘：
- *   R = 7.851 N.m，th0 = 153.687 deg（= deg_mech +2.90 deg），rms 0.077 N.m
- *   |deg| >= 12 段 rms 0.057；0~5 deg 实测比模型更靠近 0，差 0.1~0.25，是 NJ70
- *   界面死区（约 0.27 N.m）把读数压平了，模型补不平，力控别把工作点放这儿。
+ * APP_GRAV_5KG = 1 是 5 kg 配重版（2026-11-27 17:00，PV 三档匀速 671 点，
+ * C 固定 0，最小二乘）：R = 7.851 N.m，th0 = 153.687 deg（= deg_mech +2.90 deg），
+ * rms 0.077 N.m；|deg| >= 12 段 rms 0.057；0~5 deg 实测比模型更靠近 0，差
+ * 0.1~0.25，是 NJ70 界面死区（约 0.27 N.m）把读数压平了，模型补不平。
  *
- * 原纯 L 臂版（2026-10 八点扫角）留在下面，拆掉配重盘后把 APP_GRAV_5KG 改 0。 */
+ * APP_GRAV_5KG = 0（当前，空载 L 臂）是 2026-10 八点扫角版。拆掉配重盘后改 0，
+ * 重新装上 5 kg 改回 1。 */
 #ifndef APP_GRAV_5KG
 #define APP_GRAV_5KG      (0)       /* 1 = 5 kg 负载模型，0 = 空载 L 臂，当前用这个 */
 #endif
