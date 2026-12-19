@@ -4,7 +4,7 @@
 #include "main.h"
 #include "dev_joint.h"
 
-/* 关节控制 APP 层：重力矩补偿、导纳力控（PV 速度直发）、增益档位、jerk 限幅
+/* 关节控制 APP 层：重力矩补偿、导纳力控（PV 速度直发）、jerk 限幅
  *
  * TIM3 1 kHz ISR --每 2 拍--> 导纳递推 500 Hz，只算 vel_cmd，2 ms 发一帧 RPDO
  * TPDO1 2 ms    读回 0x6041 状态字、0x6064 实际位置、0x6078 电流
@@ -24,43 +24,13 @@
 #define DEG_TO_RAD(d)     ((d) * 3.14159265358979f / 180.0f)
 
 /* =====================================================================
- *  一、导纳参数
+ *  一、递推周期
  *
- *  M*acc + B*vel + K*(pos - pos_ref) = tau_ext
+ *  M/B/K 见第四节 FC_MASS_M / FC_MASS_B / FC_K_STIFF（counts 制）
  *  pos: counts   vel: counts/s   tau: N.m
- *
- *  K 刚度 N.m/deg = K * 1456.36，45 deg 处的力矩 = 45*K
- *  B 阻尼 B = 2*zeta*sqrt(K*M)
- *  M 虚拟质量 M = K/wn^2
- *
- *  改软硬就 M/B/K 三个一起同比例缩，wn 和 zeta 不动，只改多硬不改多快。
- *  运行时切档看 ADM_GAIN_LEVELS。
  * ===================================================================== */
 
-/* 预设立档。日常改这个数就够，1 = 当前手感。
- * 2/3 是早期对照档，K 太小会撞 45 deg 限位走不到平衡点。 */
-#ifndef ADM_PRESET
-#define ADM_PRESET          1
-#endif
-
-#if   ADM_PRESET == 1
-#define ADM_M               (1.0e-6)               /* 虚拟质量 */
-#define ADM_B               (7.0e-6)               /* 阻尼 */
-#define ADM_K               (1.8e-5)               /* 刚度 */
-#elif ADM_PRESET == 2
-#define ADM_M               (1.52e-6f)
-#define ADM_B               (1.91e-5f)
-#define ADM_K               (6.0e-5f)               /* 0.087 N.m/deg */
-#else
-#define ADM_M               (1.52e-7f)
-#define ADM_B               (1.91e-6f)
-#define ADM_K               (6.0e-6f)               /* 0.009 N.m/deg */
-#endif
-
 #define ADM_DT              (0.002f)                /* 递推周期 2 ms = 500 Hz */
-
-/* KEY1 循环切档，M/B/K 同比例缩，wn、zeta 不变。0=软 1=中(基准) 2=硬 */
-#define ADM_GAIN_LEVELS     3u
 
 /* 软限位，相对启动位置 */
 #define ADM_LIMIT_DEG       (45.0f)
@@ -88,10 +58,7 @@
 /* 换点死区 counts：指令变化不到这么多就不发新点，省 SDO 和 bit4 翻转 */
 #define ADM_STR_DEADBAND    (2)
 
-/* 速度限幅 counts/s。当前 13000 = 8.9 deg/s，与 0x6083=1.3e6 配套 */
-#define ADM_VEL_MAX         (13000.0f)
-
-/* 0x6081 轮廓速度，给 PP 规划器的上限，真正的约束是 ADM_VEL_MAX */
+/* 0x6081 轮廓速度，给 PP 规划器的上限，真正的约束是递推的单拍跳变 */
 #define ADM_PROF_VEL        (45000L)
 
 /* 0x6083 轮廓加速度。它就是惯性力矩的旋钮，tau = J*a/83443，抬高了必震。
@@ -110,10 +77,7 @@
  *  三、保护阈值
  * ===================================================================== */
 
-/* 外力矩保护 N.m。传感器满量程 25，正常一推 11~12；
- * 原值 12 余量只剩 0.7，一使劲就跳闸，停机后目标钉死，完全推不动 */
-#define ADM_TAU_STOP        (20.0f)
-#define ADM_TAU_STOP_CNT    (10u)                   /* 主节拍 40 ms 下连续 10 拍(400 ms)才停 */
+#define ADM_TAU_STOP_CNT    (10u)                   /* 主节拍 40 ms 下连续 10 拍(400 ms)才停，阈值见 ADM_TAU_LIMIT */
 
 /* 力矩方向：传感器读到的是"关节作用在连杆上"的力矩，关节受力相反 */
 #define ADM_TAU_SIGN        (-1.0f)
@@ -135,13 +99,7 @@
  *
  *  K=0 时退化成纯积分，稳态速度 v = f/B；当前论文实验一取 K = 1 N.m/rad
  *  （FC_K_STIFF）：K 是回正弹簧，手推位移 f/K，pd 固定时靠它把臂拉回原位。
- *
- *  APP_JOINT_FC = 0 时整段不编译，回到零力顺应版本。
  * ===================================================================== */
-
-#define APP_JOINT_FC        (1u)        /* 1 = 力控模式，0 = 零力顺应 */
-
-#if (APP_JOINT_FC != 0u)
 
 /* Mae 2024 参数，Sec. 4.2/4.3，实验一和实验二共用同一套 M/B/K
  *
@@ -153,7 +111,7 @@
  * 力测点在减速器输出端，量到的是臂自身惯性 F_meas = -J_arm*alpha，导纳环看到
  * 的等效质量是 (M - J_arm)。M 小于 J_arm 时二阶项变号，位移单调发散：
  *   带 5 kg：J_arm = 0.50，论文 M = 0.0625 让等效质量为负，s = +2.09，
- *            travel 6 s 撞 FC_DELTA_MAX，不回头（2026-11-27）
+ *            travel 6 s 撞 45 deg 软限位，不回头（2026-11-27）
  *   空载：J_arm = 0.05，M - J = 0.0125，s = -2.11，余量只有 M/J = 1.25
  *
  * 手感只由 K、B 定，稳态 d = f/K。K=1 时 1 N.m 走 57 deg，0.74 N.m 撞行程，
@@ -193,12 +151,7 @@
 #define FC_LOG_TRIG_MS      (200u)      /* 要连续超这么久才算贴上 */
 #define FC_LOG_ZC_MIN       (200)       /* 反向判据：过零前 |vel| 至少这么大 */
 
-/* 积分器绝对上限 [counts] = 42.6 deg，给软限位 45 deg 留 3500。
- * 得把自由行程盖住：11-07 给 3000（2.06 deg）时全被行程吃掉，pos_cmd 涨到
- * 214254 就冻结。 */
-#define FC_DELTA_MAX        (62000.0f)
-
-/* 单拍位置指令跳变上限 [counts] = 24，是 ADM_VEL_MAX*ADM_DT 的 92%。
+/* 单拍位置指令跳变上限 [counts] = 24，是 13000 counts/s × 2 ms = 26 的 92%。
  * Ki 步进、F_cmd 换挡都会让 delta_next 跳，不压住 PP 换点会顶出超调。
  * 原 120 是 ADM_DT = 10 ms 时的量，跟着缩到 2 ms 后等速 12000 counts/s。 */
 #define FC_DELTA_STEP       (24.0f)
@@ -209,14 +162,14 @@
 #define FC_TAU_DZ           (0.0f)
 
 /* 过载保护 [N.m] = 8。力控目标 0.3~2.0，5 kg 手推峰值 4~6，8 只在真失控时动。
- * 位置指令早就在 FC_DELTA_MAX 钉住了，K=6 时 4.5 N.m 就顶满行程，那不是故障。
+ * 位置指令早就被 45 deg 软限位钉住了，K=6 时 4.5 N.m 就顶满行程，那不是故障。
  * 连续 ADM_TAU_STOP_CNT = 10 个主节拍（40 ms/拍，共 400 ms）超限才停，单帧尖峰不打断。历史 3 -> 5 -> 8。 */
 #define FC_TAU_MAX          (8.0f)
 
 
 /* 无挡块保护：位移超过 41.2 deg 还读不到力就停机。
  * 力控在自由空间里积分器只会一直爬，没有挡块永远到不了目标力。
- * 阈值跟着 FC_DELTA_MAX 走，留 2000 counts 让它打到软限位之前先报错，
+ * 阈值 60000 counts = 41.2 deg，比 45 deg 软限位早 5536 counts 报错，
  * 免得再出现"钳在软限位上不出力"这种无声卡死。 */
 #define FC_NO_CT_CNT        (60000.0f)
 
@@ -228,11 +181,8 @@
 /* KEY1 力矩档位数。第 0 档必须是 0，启动后不加力，靠 KEY1 一档一档加上去 */
 #define FC_CMD_NUM          (5u)
 
-/* 运行期力矩保护阈值：力控用 FC_TAU_MAX = 8.0 N.m（目标 0.3~2.0）；零力顺应用 ADM_TAU_STOP = 20 N.m */
+/* 运行期力矩保护阈值：FC_TAU_MAX = 8.0 N.m（目标 0.3~2.0） */
 #define ADM_TAU_LIMIT       (FC_TAU_MAX)
-#else
-#define ADM_TAU_LIMIT       (ADM_TAU_STOP)
-#endif
 
 /* 0x6072 最大力矩 [‰ 额定]。力控启动流程 case 6 要写这一项：
  * 出厂是 2‰，电机纹丝不动。2026-11-19 之前一直没人写，力控能跑全靠上一轮 PV
@@ -285,7 +235,7 @@
  * 实验一握死 K=1 无斜坡、实验三 K=0 手拖，这两组用 0；VEL_SRC=1 必须配
  * FC_RAMP_EN=1（pd 不走，差分≈0，速度环不出力）。 */
 #ifndef PVFC_VEL_SRC
-#define PVFC_VEL_SRC        (0u)          /* 2026-12-16 实验一：回 Kp*(pos_cmd-pos_fdb) */
+#define PVFC_VEL_SRC        (0u)
 #endif
 
 /* PV 下不做静态保持自检：vel=0 时电机不出力，臂会被重力拉走，
@@ -320,8 +270,8 @@
 #define LAT_WIN_POST        (140u)      /* 末轮逐拍打印到注入后多少 ms */
 #endif
 
-#if (APP_JOINT_LAT != 0u) && ((APP_JOINT_PVFC == 0u) || (APP_JOINT_FC == 0u))
-#error "APP_JOINT_LAT 只在 PVFC=1 且 FC=1 下编"
+#if (APP_JOINT_LAT != 0u) && (APP_JOINT_PVFC == 0u)
+#error "APP_JOINT_LAT 只在 PVFC=1 下编"
 #endif
 
 /* =====================================================================
@@ -365,13 +315,6 @@
  * 5 路 x 1400 x 4 B = 28 KB。放在 jerk 块外，JERKLIM = 0 的基线也要采。 */
 #define JK_BUF_N            (1400u)
 
-/* 力控关掉时（APP_JOINT_FC = 0）力控那一段的静态变量整段不编译，限幅器没有 f
- * 可限，一起关掉，免得引用到不存在的 s_fc_* */
-#if (APP_JOINT_FC == 0u)
-#undef  APP_JOINT_JERKLIM
-#define APP_JOINT_JERKLIM   (0u)
-#endif
-
 /* =====================================================================
  *  五、对外接口
  * ===================================================================== */
@@ -386,13 +329,8 @@ void    App_Joint_Adm_StopKey(void);                /* 停机并标记原因=按键 */
 void    App_Joint_Adm_Task(void);
 uint8_t App_Joint_Adm_IsBusy(void);
 
-/* KEY1 统一入口：力控模式切 F_cmd，零力顺应模式切增益档 */
+/* KEY1 统一入口：切 F_cmd 档位 */
 void  App_Joint_Adm_Key1(void);
-
-/* 增益档位：三档 wn/zeta 不变，只改 K，45 deg 处的力矩跟着变 */
-uint8_t App_Joint_Adm_CycleGain(void);              /* 切下一档，返回 1..3 */
-uint8_t App_Joint_Adm_SetGain(uint8_t idx);         /* 0..2 指定 */
-uint8_t App_Joint_Adm_GetGain(void);                /* 0..2 */
 
 
 /* =====================================================================

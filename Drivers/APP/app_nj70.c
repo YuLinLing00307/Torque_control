@@ -69,15 +69,15 @@ extern DMA_HandleTypeDef hdma_usart2_rx;   /* CubeMX 只导出了 huart2，DMA 句柄这
 
 static uint16_t s_dma_rd = 0u;      /* 上次从 DMA 缓冲读到的位置（0..255） */
 
-/* ---- 主动上传：中断只管搬字节，主循环按帧头重同步解析 ----
+/* ---- 主动上传：DMA 循环 + 主循环搬字节，按帧头重同步解析 ----
  * 传感器 1 ms 推一帧、每帧占 70 us，帧间空隙 930 us。
- * 只要主循环能在这个空隙内重启接收就不丢字节；被 printf 卡住时丢几帧，
- * 由滑动重同步自己找回来，不需要知道丢在哪。 */
+ * DMA CIRCULAR 永不停：主循环每圈读 CNDTR 算增量搬进 s_ring；
+ * 被 printf 卡住最多晚搬几十 ms，丢的帧由滑动重同步自己找回来。 */
 #define NJ70_RING_BYTES     256u                     /* 32 帧 ≈ 32 ms 缓冲 */
 #define NJ70_RING_MASK      (NJ70_RING_BYTES - 1u)   /* 256 是 2 的幂，用与代替取模 */
 
 static uint8_t           s_ring[NJ70_RING_BYTES];
-static volatile uint16_t s_ring_wr = 0u;   /* 只增，中断里累加 */
+static volatile uint16_t s_ring_wr = 0u;   /* 只增，主循环搬字节时累加 */
 static uint16_t          s_ring_rd = 0u;   /* 只增，主循环里累加 */
 static uint32_t nj70_ring_ovf  = 0u;       /* 主循环落后一整圈，丢过几段 */
 static uint32_t nj70_sync_skip = 0u;       /* 帧头对不上，滑过几个字节 */

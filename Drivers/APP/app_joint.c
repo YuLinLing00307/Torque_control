@@ -58,18 +58,6 @@ static volatile float    s_adm_pos_cmd   = 0.0f;  /* 导纳模型算出的位置 */
 static volatile float    s_adm_pos_tgt   = 0.0f;  /* 位置目标（PP 写 0x607A，PV 只用于 err 看门狗） */
 static volatile float    s_adm_tau_grav  = 0.0f;  /* 当前姿态重力矩 */
 
-/* ---- 增益档位 ----
- * APP 侧只写 s_adm_gain_req，ISR 在拍边界一次性生效。直接写 M/B/K 的话，
- * 浮点写到一半被 TIM3 打断，ISR 会读到半新半旧的参数组合。 */
-static const float      s_adm_gain_scale[ADM_GAIN_LEVELS] = { 0.75f, 1.00f, 1.3333f };
-static volatile uint8_t s_adm_gain_req = 1u;
-static uint8_t          s_adm_gain_cur = 1u;
-static volatile float   s_adm_m     = ADM_M;
-static volatile float   s_adm_b     = ADM_B;
-static volatile float   s_adm_k     = ADM_K;
-static volatile float   s_adm_inv_m = 1.0f / ADM_M;
-
-#if (APP_JOINT_FC != 0u)
 /* ---- 力控状态（ISR 写，主循环读）----
  * 命名统一 s_fc_ 前缀 = force control，后缀表明物理量：
  *   _tau_cmd / _tau_meas 力矩 [N.m]，_delta_pos 位置偏移 [counts]，_gear 档位。
@@ -145,11 +133,9 @@ static float    s_cap_acc[JK_BUF_N];              /* 位置指令加速度 [counts/s^2]
 static uint16_t s_cap_n    = 0u;                 /* 已填拍数，饱和在 JK_BUF_N */
 static uint16_t s_cap_w    = 0u;                 /* 下一个写位置 */
 
-#if (APP_JOINT_FC != 0u)
 /* ---- Experiment 2: pd ramp state (Mae 2024 Sec. 4.3) ---- */
 static float    s_fc_ramp_ref  = 0.0f;   /* float mirror of pos_ref */
 static uint16_t s_fc_ramp_tick = 0u;     /* delay counter, one per 2 ms */
-#endif
 
 /* ---- [FC] 波形缓存 ----
  * 运行期只往 RAM 写，停机由 Adm_FcDump() 一次吐。
@@ -169,10 +155,11 @@ static uint16_t s_fc_ramp_tick = 0u;     /* delay counter, one per 2 ms */
 static struct
 {
     int32_t  fdb;        /* 实测位置 [counts]，判臂到底动没动 */
+    int32_t  travel;     /* pos_cmd - pos_ref [counts]。软限位可达 ±65536，
+                          * int16 装不下（+65536/2 = 32768 翻成 -32768），必须 int32 */
     int16_t  t2;         /* 相对触发点（未触发则相对启动），单位 FC_LOG_TU 毫秒 */
     int16_t  fmeas_m;    /* 实测力 [毫牛米] */
     int16_t  err4;       /* (pos_cmd - fdb)/4，分辨率 4 counts，防 int16 溢出 */
-    int16_t  travel2;    /* travel/2，分辨率 2 counts */
     int16_t  vel4;       /* vel/4，分辨率 4 counts/s */
 } s_fc_log[FC_LOG_N];
 
@@ -206,9 +193,6 @@ static uint32_t s_back_big   = 0u;     /* 单段 >= 100 counts */
 static uint32_t s_back_mid   = 0u;     /* 单段 20 ~ 100 counts */
 static uint32_t s_back_sml   = 0u;     /* 单段 3 ~ 20 counts */
 
-
-#endif
-
 /* ---- PV 速度接口：ISR 算完直接发 ----
  * Adm_Solve100 每拍算一次 vel，TIM3 中断紧接着发一帧 RPDO，不再经过主循环。
  * 500 Hz 下主循环一圈跟不上 2 ms 节拍（printf 一行就要 5.2 ms）。
@@ -233,7 +217,6 @@ static uint16_t         s_adm_sw_last   = 0xFFFFu;
 static uint8_t  s_adm_step     = ADM_STEP_IDLE;
 static uint32_t s_adm_step_t   = 0u;
 static uint32_t s_adm_mon_t    = 0u;              /* 40 ms 主节拍 */
-static uint32_t s_adm_print_t  = 0u;
 static uint32_t s_adm_run_t0   = 0u;
 static uint8_t  s_adm_stop_rsn = ADM_STOP_NONE;
 static uint8_t  s_adm_tau_cnt  = 0u;              /* 外力矩连续超限计数 */
@@ -257,13 +240,6 @@ static volatile int32_t s_adm_jump_pk  = 0;
 static volatile int32_t s_adm_err_pk   = 0;   /* max|tgt-fdb|，顶力的正比量 */
 static volatile int32_t s_adm_vel_at_pk = 0;  /* err_pk 出现时的递推速度 */
 
-/* ---- 打印缓存（只有零力顺应模式用，力控模式不用这两条 SDO）---- */
-#if (APP_JOINT_FC == 0u)
-static int32_t s_adm_tq_pm    = 0;                /* 0x6077 permille 额定 */
-static int32_t s_adm_vel_fb   = 0;                /* 0x606C counts/s */
-static int32_t s_adm_tau_echo = 0;                /* 外力矩 mN.m */
-#endif
-
 /* ---- 扫角自检 ---- */
 static int32_t  s_pos0     = 0;
 static int32_t  s_target   = 0;
@@ -274,7 +250,6 @@ static float    s_sum_tau  = 0.0f;
 static uint16_t s_cnt_tau  = 0;
 static uint32_t s_t0       = 0;
 
-static void Adm_ApplyGain(uint8_t idx);
 /* =====================================================================
  *  一、底层 IO（阻塞，只在主循环里调）
  * ===================================================================== */
@@ -369,25 +344,6 @@ static uint8_t Adm_PpSend(int32_t tgt)
 /* =====================================================================
  *  三、控制核心：500 Hz 递推 + TIM3 中断
  * ===================================================================== */
-
-/* =====================================================================
- *  运行时增益档位
- *  KEY1 -> App_Joint_Adm_CycleGain() -> 只写请求位 -> ISR 拍边界生效
- * ===================================================================== */
-static void Adm_ApplyGain(uint8_t idx)
-{
-    float sc;
-
-    if (idx >= ADM_GAIN_LEVELS) idx = 0u;
-    sc = s_adm_gain_scale[idx];
-
-    s_adm_m     = ADM_M * sc;
-    s_adm_b     = ADM_B * sc;
-    s_adm_k     = ADM_K * sc;
-    s_adm_inv_m = 1.0f / s_adm_m;      /* 一次除法，只在切档那一拍做 */
-
-    s_adm_gain_cur = idx;
-}
 
 #if (APP_JOINT_JERKLIM != 0u)
 /* ---------------------------------------------------------------------
@@ -505,12 +461,10 @@ static float Adm_JerkLimit(float dstar)
     /* 式 (28m) */
     dk = 3.0f * s_jk_d1 - 3.0f * s_jk_d2 + s_jk_d3 + T2 * T * j;
 
-    /* 输出也要钳在偏移上限内。调用前 d* 钳了 ±FC_DELTA_MAX，但限幅器的
-     * 三阶外推在高速撞上限时会顺着惯性冲出去（实测到 -68685），
-     * 随后 d* 钉回 -62000，下一拍 j* 被算出 8e11 的假峰。状态存钳位后的值。 */
-    if (dk >  FC_DELTA_MAX) dk =  FC_DELTA_MAX;
-    if (dk < -FC_DELTA_MAX) dk = -FC_DELTA_MAX;
-
+    /* 位置上限只在后面的软限位（±ADM_LIMIT_CNT = ±45 deg）里钳一道：
+     * 钳住时那里会把 s_jk_d1/d2/d3 一起对齐到钳位值（抗饱和）。
+     * 不要在这里再钳一次：硬钳位不配状态对齐会把三阶差分打出假加速度，
+     * L_k 变空集，单拍指令弹出几千 counts（2026-12-16 实测 4114）。 */
     s_jk_d3 = s_jk_d2;
     s_jk_d2 = s_jk_d1;
     s_jk_d1 = dk;
@@ -536,7 +490,6 @@ static float Adm_JerkLimit(float dstar)
 }
 #endif   /* APP_JOINT_JERKLIM != 0 */
 
-#if (APP_JOINT_FC != 0u)
 /* ---------------------------------------------------------------------
  *  采样：ISR 每拍（500 Hz）调一次，把五路采样写进 RAM（JERKLIM=0 时少 acc 一路）。
  *  运行期一律不 printf —— 串口一帧 40 字节要 3.5 ms @115200，比整拍还长，
@@ -757,7 +710,7 @@ static void Adm_FcLog(float f, int32_t fdb, int32_t err, int32_t tr, int32_t vel
     s_fc_log[w].t2      = (int16_t)tt;
     s_fc_log[w].fmeas_m = (int16_t)(f * 1000.0f);
     s_fc_log[w].err4    = (int16_t)(err / 4);
-    s_fc_log[w].travel2 = (int16_t)(tr / 2);
+    s_fc_log[w].travel  = tr;
     s_fc_log[w].vel4    = (int16_t)(vel / 4);
 
     s_fc_log_w = (uint16_t)((w + 1u) % (uint16_t)FC_LOG_N);
@@ -804,7 +757,7 @@ static void Adm_FcDump(void)
                (double)((float)s_fc_log[idx].fmeas_m / 1000.0f),
                (long)((int32_t)s_fc_log[idx].err4 * 4),
                (long)s_fc_log[idx].fdb,
-               (long)((int32_t)s_fc_log[idx].travel2 * 2),
+               (long)s_fc_log[idx].travel,
                (long)((int32_t)s_fc_log[idx].vel4 * 4));
     }
 }
@@ -892,7 +845,6 @@ static void Adm_JerkPeakReport(void)
 }
 
 #endif   /* APP_JOINT_JERKLIM != 0 */
-#endif   /* APP_JOINT_FC != 0 */
 
 /* ---------------------------------------------------------------------
  *  500 Hz：导纳递推（TIM3 每 1 ms 进来，第 2 次做一次）
@@ -901,9 +853,6 @@ static void Adm_JerkPeakReport(void)
 static void Adm_Solve100(void)
 {
     float   tau_ext;
-#if (APP_JOINT_FC == 0u)
-    float   acc_cmd;                    /* 只有零力顺应才用得到 */
-#endif
     float   delta_vel;
     float   delta_pos;
     float   pos_cmd;
@@ -912,12 +861,6 @@ static void Adm_Solve100(void)
     int32_t target;
 
     s_adm_beat++;
-
-    /* 档位切换只在拍边界生效，见上方 s_adm_gain_req 的注释 */
-    if (s_adm_gain_req != s_adm_gain_cur)
-    {
-        Adm_ApplyGain(s_adm_gain_req);
-    }
 
     /* 重力矩在本拍现算，不能读主循环留下的旧值。
      * 一是它只取决于真实姿态，所以用 pos_fdb 不用 pos_cmd，用指令算会把
@@ -938,9 +881,8 @@ static void Adm_Solve100(void)
         tau_ext = 0.0f;
     }
 
-#if (APP_JOINT_FC != 0u)
-    /* ---- 力控：力误差 -> 位置积分。K 项不参与，M/B 也不用 ----
-     * 稳态 tau_ext = tau_cmd，与挡块装在哪儿无关（推导见头文件第四节）。
+    /* ---- 力控：力误差 -> 二阶导纳递推（M/B/K 见头文件第四节）----
+     * 稳态 tau_out = F_cmd，与挡块装在哪儿无关（推导见头文件第四节）。
      * 顶住挡块时 tau_ext 就是关节输出力矩，指令 1 N.m 就代表真的出 1 N.m。 */
     if (s_adm_hold != 0u)
     {
@@ -1084,9 +1026,6 @@ static void Adm_Solve100(void)
         /* 递推已经用完 d1/d2，先把历史滚动一格；s_fc_delta_pos 在下面才更新 */
         s_fc_delta_prev = s_fc_delta_pos;
 
-        if (delta_next >  FC_DELTA_MAX) delta_next =  FC_DELTA_MAX;
-        if (delta_next < -FC_DELTA_MAX) delta_next = -FC_DELTA_MAX;
-
 #if (APP_JOINT_JERKLIM != 0u)
         /* ---- 论文式 (28)：积分结果先当"想去的地方"，再被 jerk 投影拦一道 ----
          * 没咬住时和上一行完全等价（q_k = q*_k），咬住时 q 走在投影边界上。
@@ -1097,7 +1036,7 @@ static void Adm_Solve100(void)
 #else
         /* ---- 限斜率：F_cmd 换挡、二阶递推都不能变成单拍大跳 ----
          * PP 模式每拍给一个绝对目标点，跳太远驱动器要重新规划，实测会顶出
-         * 超调（ADM_VEL_MAX*ADM_DT = 26 counts 是原设计上限，这里留 8% 余量）。 */
+         * 超调（原设计上限 26 counts，这里取 24 留 8% 余量）。 */
         jump = delta_next - s_fc_delta_pos;
         if (jump >  FC_DELTA_STEP) delta_next = s_fc_delta_pos + FC_DELTA_STEP;
         if (jump < -FC_DELTA_STEP) delta_next = s_fc_delta_pos - FC_DELTA_STEP;
@@ -1109,24 +1048,6 @@ static void Adm_Solve100(void)
         delta_pos = delta_next;
         pos_cmd   = (float)s_adm_pos_ref + delta_next;
     }
-#else
-    delta_vel = s_adm_delta_vel;
-    delta_pos = s_adm_delta_pos;
-
-    /* 导纳方程： M*acc + B*vel + K*delta = tau_ext
-     * 实测位置不参与 pos_cmd，只用于重力补偿和看门狗。 */
-    acc_cmd = (tau_ext - s_adm_b * delta_vel - s_adm_k * delta_pos) * s_adm_inv_m;
-
-    /* 先限速度再积分，顺序不能反 */
-    delta_vel += acc_cmd * ADM_DT;
-
-    if (delta_vel >  ADM_VEL_MAX) delta_vel =  ADM_VEL_MAX;
-    if (delta_vel < -ADM_VEL_MAX) delta_vel = -ADM_VEL_MAX;
-
-    delta_pos += delta_vel * ADM_DT;
-
-    pos_cmd = (float)s_adm_pos_ref + delta_pos;
-#endif
 
     /* 软限位相对启动位置，纯粹钳位 */
     pos_lo = (float)(s_adm_pos_home - ADM_LIMIT_CNT);
@@ -1144,7 +1065,6 @@ static void Adm_Solve100(void)
         if (delta_vel < 0.0f) delta_vel = 0.0f;
     }
 
-#if (APP_JOINT_FC != 0u)
     /* 软限位上面对 pos_cmd 钳过位之后，积分器状态也要跟着回退，
      * 否则 s_fc_delta_pos 会继续累加(windup)，反向时要先"还债"才动。
      * 正常拍 delta_pos 就等于 s_fc_delta_pos，这一步是幂等的。 */
@@ -1162,7 +1082,6 @@ static void Adm_Solve100(void)
 #endif
         s_fc_delta_pos = delta_pos;
     }
-#endif
 
     s_adm_delta_pos = delta_pos;
     s_adm_delta_vel = delta_vel;
@@ -1214,7 +1133,6 @@ static void Adm_Solve100(void)
     }
 #endif
 
-#if (APP_JOINT_FC != 0u)
     Adm_Capture();             /* 500 Hz 存 RAM，停机统一算，运行期不打印 */
 
     /* ---- 波形缓存也在这里存（2026-12-11）----
@@ -1226,7 +1144,6 @@ static void Adm_Solve100(void)
               (int32_t)pos_cmd - s_adm_pos_fdb,
               (int32_t)pos_cmd - s_adm_pos_ref,
               (int32_t)s_pvfc_vel);
-#endif
 
     /* 峰值，纯测量。单拍跳变上限见 App_Joint_Adm_Stop() 的打印 */
     {
@@ -1247,11 +1164,11 @@ static void Adm_Solve100(void)
         s_adm_tgt_prev = target;
     }
 
-#if (APP_JOINT_FC != 0u)
     /* ---- travel 倒退检测 ----
      * tr 用 pos_cmd - pos_ref，跟回放表 travel 列是同一个量。
-     * 软限位钳位也会让 tr 掉，但那在 ±45 deg（64400 counts）之外，
-     * 力控实际只走到 43000，够不着，不用区分。 */
+     * 注意：手推往返时 tr 本来就会双向走，反向那半程都计入"倒退"；
+     * 顶到 ±45 deg 软限位（±65536 counts）后松手/反向，tr 从 65536 掉下来
+     * 也会被记成一整段（可达 13 万 counts），那是限位钳位不是粘滑。 */
     {
         float tr = pos_cmd - (float)s_adm_pos_ref;
         float d  = tr - s_back_prev;
@@ -1281,7 +1198,6 @@ static void Adm_Solve100(void)
         }
         s_back_prev = tr;
     }
-#endif
 }
 
 /* =====================================================================
@@ -1646,7 +1562,7 @@ static void App_Joint_Adm_Step(void)
         Dev_Joint_SetPosFreeze(1u);      /* 独占 SDO：挡住 app_nj70 的周期性位置读 */
 #if (APP_JOINT_LAT != 0u)
         printf("\r\n[ADM] ===== 延迟测试启动（PV 速度模式 · 0x60FF 阶跃）=====\r\n");
-#elif (APP_JOINT_FC != 0u)
+#else
 #if (APP_JOINT_PVFC != 0u)
         printf("\r\n[ADM] ===== 力控模式启动（PV 速度流 · %u Hz 递推）=====\r\n",
                (unsigned)(ADM_ISR_HZ / ADM_SUB));
@@ -1663,8 +1579,8 @@ static void App_Joint_Adm_Step(void)
         printf("[ADM] 实验一：pd 固定，手推末端；K=%.2f N.m/rad\r\n",
                (double)(FC_K_STIFF * 83447.0f));
 #endif
-        printf("[ADM] 力矩符号 %.0f  积分上限 %.0f counts\r\n",
-               (double)ADM_TAU_SIGN, (double)FC_DELTA_MAX);
+        printf("[ADM] 力矩符号 %.0f  软限位 ±%.0f deg (%ld counts)\r\n",
+               (double)ADM_TAU_SIGN, (double)ADM_LIMIT_DEG, (long)ADM_LIMIT_CNT);
 #if (APP_JOINT_JERKLIM != 0u)
         printf("[ADM] 单拍跳变 <= %.0f counts（jerk 限幅速度上限 JK_V*DT）\r\n",
                (double)(JK_V * ADM_DT));
@@ -1672,21 +1588,6 @@ static void App_Joint_Adm_Step(void)
         printf("[ADM] 单拍跳变 <= %.0f counts\r\n",
                (double)FC_DELTA_STEP);
 #endif
-#else
-#if (APP_JOINT_PVFC != 0u)
-        printf("\r\n[ADM] ===== 导纳控制启动（PV 速度流 · %u Hz 递推）=====\r\n",
-               (unsigned)(ADM_ISR_HZ / ADM_SUB));
-#else
-        printf("\r\n[ADM] ===== 导纳控制启动（PP 位置流 · %u ms 换点）=====\r\n",
-               (unsigned)ADM_STR_MS);
-#endif
-        printf("[ADM] M=%.2e  B=%.2e  K=%.2e  软限位 +-%.1f deg (预设 %d)\r\n",
-               (double)s_adm_m, (double)s_adm_b, (double)s_adm_k,
-               (double)ADM_LIMIT_DEG, (int)ADM_PRESET);
-        printf("[ADM] 力矩符号 %.0f  等效惯量 J=%.2f kg.m^2  刚度 %.3f N.m/deg  档位 %u/%u\r\n",
-               (double)ADM_TAU_SIGN, (double)(s_adm_m * 83443.0f),
-               (double)(s_adm_k * 83443.0f / 57.2958f),
-               (unsigned)(s_adm_gain_cur + 1u), (unsigned)ADM_GAIN_LEVELS);
 #endif
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
          * 否则传感器晚到几十 ms 就直接判死。这里最多等 500 ms。 */
@@ -1784,7 +1685,7 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 5u:
-        /* 0x6081 轮廓速度：设成 ADM_PROF_VEL = 45000 counts/s，远高于软件限速 ADM_VEL_MAX。
+        /* 0x6081 轮廓速度：设成 ADM_PROF_VEL = 45000 counts/s，远高于递推的单拍跳变上限。
          * 只是给 PP 规划器一个上限，真正约束速度的是我们自己的递推。 */
         if (!Adm_Wr(OD_PROFILE_VELOCITY, 0u, (uint32_t)ADM_PROF_VEL, 4u))
         {
@@ -2021,12 +1922,10 @@ static void App_Joint_Adm_Step(void)
         s_adm_stop_rsn  = ADM_STOP_NONE;
         s_adm_pos_t     = uwTick;
         s_adm_mon_t     = uwTick;
-        s_adm_print_t   = uwTick;
         s_adm_run_t0    = uwTick;
         s_adm_tpdo_lc   = Dev_Joint_TpdoPosCount();
         s_adm_pos_home  = s_adm_pos_ref;      /* 软限位的绝对基准，之后不再动 */
 
-#if (APP_JOINT_FC != 0u)
         /* 每次启动都从 0 力开始，绝不复用上次的 F_cmd */
         s_fc_gear  = 0u;
         s_fc_tau_cmd  = 0.0f;
@@ -2089,7 +1988,6 @@ static void App_Joint_Adm_Step(void)
         s_back_big   = 0u;
         s_back_mid   = 0u;
         s_back_sml   = 0u;
-#endif
 
         s_adm_tgt_prev = (int32_t)s_adm_pos_tgt;
         s_adm_jump_pk  = 0;
@@ -2127,7 +2025,7 @@ static void App_Joint_Adm_Step(void)
         s_adm_step = ADM_STEP_RUN;
 #if (APP_JOINT_LAT != 0u)
         printf("[LAT] 已启动：静置 %u ms 后开始，KEY0 随时停\r\n", (unsigned)LAT_SETTLE_MS);
-#elif (APP_JOINT_FC != 0u)
+#else
         /* 当前生效的重力矩模型：跑之前先核这一行，换负载忘了改宏会立刻看出来 */
         printf("[ADM] 重力模型 %s：R=%.3f N.m  零点 %.2f deg（deg_mech %+.2f）\r\n",
                (APP_GRAV_5KG != 0) ? "5kg" : "空载",
@@ -2189,14 +2087,6 @@ static void App_Joint_Adm_Step(void)
                    (double)COUNT_TO_DEG(0.3f / FC_MASS_B),
                    (double)COUNT_TO_DEG(1.0f / FC_MASS_B));
         }
-#else
-        printf("[ADM] [ OK ] 控制环已启动，按键再按一次停机\r\n");
-        printf("[ADM]    t_ms     cmd    fdb    err     tgt tau_ext  ok  bad    tq     vel\r\n");
-        printf("[ADM]   tgt = 最后一次采信的 0x607A；tq = 0x6077(‰额定)；vel = 0x606C(counts/s)\r\n");
-        printf("[ADM]   err = cmd - fdb（驱动器真正感受到的偏差，正比于顶力）\r\n");
-        printf("[ADM]   速度上限 %.0f counts/s (%.1f deg/s)，无超前补偿\r\n",
-               (double)ADM_VEL_MAX, (double)COUNT_TO_DEG((int32_t)ADM_VEL_MAX));
-        printf("[ADM]   机制：PP 轮廓（0x0F->0x607A->0x3F 三帧 SDO）\r\n");
 #endif
         break;
 
@@ -2350,14 +2240,12 @@ void App_Joint_Adm_Stop(void)
                (unsigned long)(s_adm_drv_err & 0xFFFFu), Adm_DrvFaultName(s_adm_drv_err));
         break;
     case ADM_STOP_STEP: printf("启动流程失败\r\n");                  break;
-#if (APP_JOINT_FC != 0u)
     case ADM_STOP_NOCT:
         printf("没顶到挡块：位移已超 %.0f counts (%.1f deg)，实测力仍低于 %.2f N.m\r\n",
                (double)FC_NO_CT_CNT, (double)COUNT_TO_DEG((int32_t)FC_NO_CT_CNT),
                (double)FC_NO_CT_TAU);
         printf("  力控在自由空间里只会一直往前爬，说明挡块不在 41 deg 行程内\r\n");
         break;
-#endif
     default:            printf("未知\r\n");                          break;
     }
 
@@ -2379,7 +2267,7 @@ void App_Joint_Adm_Stop(void)
                (unsigned long)s_adm_beat, (unsigned)(ADM_ISR_HZ / ADM_SUB),
                (unsigned long)s_adm_pp_ok, (unsigned long)s_adm_pp_bad);
 #endif
-        /* 单拍跳变上限：JERKLIM=0 时是 ADM_VEL_MAX*DT = 26 counts（限斜率那一段）；
+        /* 单拍跳变上限：JERKLIM=0 时是 FC_DELTA_STEP = 24 counts（限斜率那一段）；
          * JERKLIM!=0 时那一段整个被 #if 排掉了，真正生效的是 jerk 限幅器里的
          * 速度上限 JK_V*DT = 250 counts。旧版无条件打 26，实测 162 看着像"超限 6 倍"，
          * 其实一直合法，白白让人去查一个不存在的故障。 */
@@ -2387,15 +2275,15 @@ void App_Joint_Adm_Stop(void)
         printf("[ADM] 单拍位置指令跳变峰值 = %ld counts（当前上限 JK_V*DT = %ld）\r\n",
                (long)s_adm_jump_pk, (long)(int32_t)(JK_V * ADM_DT));
 #else
-        printf("[ADM] 单拍位置指令跳变峰值 = %ld counts（当前上限 ADM_VEL_MAX*DT = %ld）\r\n",
-               (long)s_adm_jump_pk, (long)(int32_t)(ADM_VEL_MAX * ADM_DT));
+        printf("[ADM] 单拍位置指令跳变峰值 = %ld counts（当前上限 FC_DELTA_STEP = %ld）\r\n",
+               (long)s_adm_jump_pk, (long)(int32_t)FC_DELTA_STEP);
 #endif
         printf("[ADM] |指令-反馈| 峰值 = %ld counts (%.1f deg)，出现在速度 %+ld counts/s 时\r\n",
                (long)s_adm_err_pk, (double)COUNT_TO_DEG(s_adm_err_pk), (long)s_adm_vel_at_pk);
         printf("[ADM] 净漂移 %+ld counts (%.3f deg)\r\n",
                (long)(s_adm_pos_fdb - s_adm_pos_home),
                (double)COUNT_TO_DEG(s_adm_pos_fdb - s_adm_pos_home));
-#if ((APP_JOINT_FC != 0u) && (APP_JOINT_LAT == 0u))
+#if (APP_JOINT_LAT == 0u)
         printf("[ADM] 力控：F_cmd = %+.2f N.m，停机前实测 %+.3f N.m，偏差 %+.2f N.m\r\n",
                (double)s_fc_tau_cmd, (double)s_fc_tau_meas, (double)(s_fc_tau_cmd - s_fc_tau_meas));
         Adm_CapReport();
@@ -2574,8 +2462,8 @@ void App_Joint_Adm_Task(void)
 
     /* ---- 看门狗 1：外力矩 ----
      * NJ70 夹在关节与连杆之间，读的是关节输出轴作用在连杆上的力矩，
-     * 里面包含驱动器自己的出力。阈值用 ADM_TAU_LIMIT：力控 FC_TAU_MAX=8 N.m
-     * （目标 0.3~2.0），零力顺应 ADM_TAU_STOP=20 N.m；主节拍 40 ms 连续
+     * 里面包含驱动器自己的出力。阈值用 ADM_TAU_LIMIT = FC_TAU_MAX = 8 N.m
+     * （目标 0.3~2.0）；主节拍 40 ms 连续
      * ADM_TAU_STOP_CNT=10 拍（400 ms）才停。 */
     te = torque - s_adm_tau_grav;
     if (te > ADM_TAU_LIMIT || te < -ADM_TAU_LIMIT)
@@ -2618,11 +2506,10 @@ void App_Joint_Adm_Task(void)
         s_adm_err_cnt = 0u;
     }
 
-#if (APP_JOINT_FC != 0u)
     /* ---- 看门狗 4：找不到挡块 ----
      * 力控的本质是"力不够就往前挪"，没有挡块时误差恒等于 F_cmd，
      * 积分器会一直往前爬（K=0 时稳态速度 v = F_cmd/FC_MASS_B，0.3 N.m -> 34 deg/s）。
-     * 以前靠 FC_DELTA_MAX 无声卡死，看不出为什么不动。
+     * 以前靠位置上限无声卡死，看不出为什么不动。
      * 现在明确停机并报出"走了多远、力是多少"。 */
     if (s_adm_hold == 0u)
     {
@@ -2662,88 +2549,13 @@ void App_Joint_Adm_Task(void)
                (unsigned long)s_pvfc_txok);
     }
 #endif
-#else
-    /* ---- 定期打印（500 ms）---- */
-    if ((uwTick - s_adm_print_t) >= 500u)
-    {
-        s_adm_print_t = uwTick;
-
-        if (Adm_Rd(OD_TORQUE_ACTUAL, 0u, &v))
-            s_adm_tq_pm = (int32_t)(int16_t)(v & 0xFFFFu);
-        if (Adm_Rd(OD_VELOCITY_ACTUAL, 0u, &v))
-            s_adm_vel_fb = (int32_t)v;
-        s_adm_tau_echo = (int32_t)(te * ADM_TAU_SIGN * 1000.0f);
-
-        printf("[ADM] %6lu  %7ld  %7ld  %5ld  %7ld  %+6.3f  %4lu %4lu  %5ld %7ld\r\n",
-               (unsigned long)(uwTick - s_adm_run_t0),
-               (long)(int32_t)s_adm_pos_cmd,
-               (long)s_adm_pos_fdb,
-               (long)err,
-               (long)s_adm_pp_sent,
-               (double)((float)s_adm_tau_echo / 1000.0f),
-               (unsigned long)s_adm_pp_ok,
-               (unsigned long)s_adm_pp_bad,
-               (long)s_adm_tq_pm, (long)s_adm_vel_fb);
-    }
-#endif
-}
-/* =====================================================================
- *  七、增益档位（KEY1 调用）
- * ===================================================================== */
-
-uint8_t App_Joint_Adm_GetGain(void)
-{
-    return s_adm_gain_req;
 }
 
-uint8_t App_Joint_Adm_SetGain(uint8_t idx)
-{
-    if (idx >= ADM_GAIN_LEVELS) idx = 0u;
-    s_adm_gain_req = idx;
-    return idx;
-}
-
-/* 循环切到下一档，打印一行。返回新档位（1..3，给人看的编号）。
- * 运行中切档不重置 delta_pos / delta_vel：位置连续、力矩突变，
- * 手感觉到的就是"弹簧突然变硬/变软"，正是要对比的东西。 */
-uint8_t App_Joint_Adm_CycleGain(void)
-{
-    static const char *nm[ADM_GAIN_LEVELS] = { "软", "中", "硬" };
-    /* 按 中 -> 软 -> 硬 走，不是按编号走。默认停在中档，
-     * 第一下更省力、第二下更硬，比"第一下直接跳到最硬"好对比。 */
-    static const uint8_t ord[ADM_GAIN_LEVELS] = { 1u, 0u, 2u };
-    uint8_t i;
-    uint8_t idx;
-    float   kk;
-
-    for (i = 0u; i < ADM_GAIN_LEVELS; i++)
-    {
-        if (ord[i] == s_adm_gain_req) break;
-    }
-    if (i >= ADM_GAIN_LEVELS) i = 0u;
-    idx = ord[(uint8_t)((i + 1u) % ADM_GAIN_LEVELS)];
-
-    s_adm_gain_req = idx;
-
-    kk = ADM_K * s_adm_gain_scale[idx] * 83443.0f / 57.2958f;   /* N.m/deg */
-
-    printf("[ADM] 档位 %u/%u = %s  K=%.3f N.m/deg（45 deg 对应 %.1f N.m）"
-           "  M=%.2e B=%.2e%s\r\n",
-           (unsigned)(idx + 1u), (unsigned)ADM_GAIN_LEVELS, nm[idx],
-           (double)kk, (double)(kk * ADM_LIMIT_DEG),
-           (double)(ADM_M * s_adm_gain_scale[idx]),
-           (double)(ADM_B * s_adm_gain_scale[idx]),
-           (App_Joint_Adm_IsBusy() != 0u) ? "  [运行中，下一拍生效]" : "");
-
-    return (uint8_t)(idx + 1u);
-}
-
-/* KEY1 统一入口：力控模式切 F_cmd，零力顺应模式切增益档。
- * 力控只在运行态允许改 —— 启动流程和静态自检期间 F_cmd 必须保持 0，
+/* KEY1 统一入口：切 F_cmd 档位。
+ * 只在运行态允许改 —— 启动流程和静态自检期间 F_cmd 必须保持 0，
  * 否则自检那 2 s 会一边"钉死目标"一边往积分器里灌力指令。 */
 void App_Joint_Adm_Key1(void)
 {
-#if (APP_JOINT_FC != 0u)
     if (s_adm_step != ADM_STEP_RUN || s_adm_hold != 0u)
     {
         printf("[FC] 还在启动或静态自检，等\"静态保持自检通过\"那行出来再按\r\n");
@@ -2767,9 +2579,6 @@ void App_Joint_Adm_Key1(void)
     printf("[FC] F_cmd = %.1f N.m（档 %u/%u），下一拍生效\r\n",
            (double)s_fc_tau_cmd,
            (unsigned)(s_fc_gear + 1u), (unsigned)FC_CMD_NUM);
-#else
-    (void)App_Joint_Adm_CycleGain();
-#endif
 }
 
 /* =====================================================================
