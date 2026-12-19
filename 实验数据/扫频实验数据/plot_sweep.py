@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 扫频测试画图与汇总：解析固件 APP_JOINT_SWEEP=1 跑完打出的串口日志。
+支持两条通道（固件宏 SWEEP_CH_PT 选择，脚本按日志内容自动识别）：
+    PV 速度通道 0x60FF -> 0x6064 / 0x6078   （默认口径，输出 bode_pos/bode_cur/vel_* 等）
+    PT 力矩通道 0x6071 -> 0x6078 / 0x6064   （输出 bode_cur/cur_f*/cur_all/wave_f*/quality）
 
 用法：
     python plot_sweep.py 日志.txt [-o 输出目录]
@@ -63,6 +66,11 @@ RE_TABLE = re.compile(
     r"^\[SWEEP\]\s+([\d.]+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)"
     r"\s+\|\s+([\d.]+)\s+(-?[\d.]+)\s+([\d.]+)\s*$"
 )
+# PT 通道汇总行：f  A_tau  A_cur  A_cur/A_tau  phi_I  Td_I | A_pos  phi_pos
+RE_TABLE_PT = re.compile(
+    r"^\[SWEEP\]\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)"
+    r"\s+\|\s+([\d.]+)\s+(-?[\d.]+)\s*$"
+)
 RE_DC = re.compile(
     r"^\[SWEEP\]\s+([\d.]+) Hz\s+pos\s+([+-][\d.]+) counts\s+cur\s+([+-][\d.]+) permil"
     r"\s+cur_pk\s+(\d+) permil"
@@ -81,22 +89,33 @@ def read_text(path):
     return raw.decode("utf-8", errors="ignore")
 
 
-def parse_log(text):
+def parse_log(text, is_pt=False):
     """返回 (rows, raws)。rows: 每个频点的汇总 dict 列表；raws: idx -> dict。"""
     rows, raws = [], {}
     cur_raw = None
 
     for ln in text.splitlines():
         ln = ln.strip("\r\n ")
-        m = RE_TABLE.match(ln)
-        if m:
-            f, vpk, apos, ratio, phi, pred, acur, phii, i3 = (float(x) for x in m.groups())
-            rows.append({
-                "f_hz": f, "v_pk": vpk, "A_pos": apos, "ratio": ratio,
-                "phi_deg": phi, "pred_deg": pred, "A_cur": acur,
-                "phi_I_deg": phii, "I3_pct": i3,
-            })
-            continue
+        if is_pt:
+            m = RE_TABLE_PT.match(ln)
+            if m:
+                f, a_tau, a_cur, ratio, phi_i, td_i, a_pos, phi_p = (float(x) for x in m.groups())
+                rows.append({
+                    "f_hz": f, "a_tau": a_tau, "A_cur": a_cur, "ratio": ratio,
+                    "phi_I_deg": phi_i, "td_i_ms": td_i, "A_pos": a_pos,
+                    "phi_pos_deg": phi_p,
+                })
+                continue
+        else:
+            m = RE_TABLE.match(ln)
+            if m:
+                f, vpk, apos, ratio, phi, pred, acur, phii, i3 = (float(x) for x in m.groups())
+                rows.append({
+                    "f_hz": f, "v_pk": vpk, "A_pos": apos, "ratio": ratio,
+                    "phi_deg": phi, "pred_deg": pred, "A_cur": acur,
+                    "phi_I_deg": phii, "I3_pct": i3,
+                })
+                continue
 
         m = RE_DC.match(ln)
         if m and rows:
@@ -254,26 +273,34 @@ def plot_bode_cur(rows, out_png):
     plt.close(fig)
 
 
-def plot_wave(raw, out_png, cur_lim=700.0):
+def plot_wave(raw, out_png, cur_lim=700.0, pt=False):
     j = np.asarray(raw["j"], dtype=float)
     t = j * DT
     pos = np.asarray(raw["pos"], dtype=float)
     cur = np.asarray(raw["cur"], dtype=float)
     f = raw["f"]
     av = raw["v_pk"]
-    w = 2.0 * np.pi * f
-    # 理想积分：θ(t) = A/(2πf) * (1 − cos(2πf t))，这里 A 是速度峰值 [counts/s]
-    ideal = av / w * (1.0 - np.cos(w * t))
 
     fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(8.0, 5.6))
     ax1.plot(t, pos, lw=0.8, color="#1f77b4", label="pos − pos_ref [counts]")
-    ax1.plot(t, ideal, lw=1.0, ls="--", color="#ff7f0e", alpha=0.85,
-             label="理想积分 A/ω·(1−cosωt)")
-    ax1.set_ylabel("位置偏差 [counts]")
-    ax1.grid(True, ls=":", alpha=0.5)
-    ax1.legend(loc="best", fontsize=8)
-    ax1.set_title(f"扫频原始波形  idx={raw['idx']}  f={f:g} Hz  v_pk={av:.0f} counts/s"
-                  f"  ({av / COUNTS_PER_DEG:.1f} deg/s)  N={len(j)}")
+    if pt:
+        # PT：±30 permil 小于静摩擦，臂应不动，位置基准线画 0
+        ax1.axhline(0.0, color="0.45", ls="--", lw=1.0, label="臂应静止（0）")
+        ax1.set_ylabel("位置偏差 [counts]")
+        ax1.grid(True, ls=":", alpha=0.5)
+        ax1.legend(loc="best", fontsize=8)
+        ax1.set_title(f"PT 扫频原始波形  idx={raw['idx']}  f={f:g} Hz  A_tau={av:.1f} permil  N={len(j)}")
+    else:
+        w = 2.0 * np.pi * f
+        # 理想积分：θ(t) = A/(2πf) * (1 − cos(2πf t))，这里 A 是速度峰值 [counts/s]
+        ideal = av / w * (1.0 - np.cos(w * t))
+        ax1.plot(t, ideal, lw=1.0, ls="--", color="#ff7f0e", alpha=0.85,
+                 label="理想积分 A/ω·(1−cosωt)")
+        ax1.set_ylabel("位置偏差 [counts]")
+        ax1.grid(True, ls=":", alpha=0.5)
+        ax1.legend(loc="best", fontsize=8)
+        ax1.set_title(f"扫频原始波形  idx={raw['idx']}  f={f:g} Hz  v_pk={av:.0f} counts/s"
+                      f"  ({av / COUNTS_PER_DEG:.1f} deg/s)  N={len(j)}")
 
     ax2.plot(t, cur, lw=0.8, color="#2ca02c", label="0x6078 电流 [permil]")
     ax2.axhline(cur_lim, color="#d62728", ls="--", lw=0.9, label=f"电流安全线 ±{cur_lim:.0f}‰")
@@ -436,6 +463,218 @@ def plot_quality(rows, out_png):
     plt.close(fig)
 
 
+# ======================= PT 力矩通道 =======================
+
+def _cur_curves(raw):
+    """PT：返回 (j, t, c_cmd, c_fb, c_fit, A_cur, phi_I, Td_I_ms)。"""
+    j = np.asarray(raw["j"], dtype=float)
+    t = j * DT
+    f = raw["f"]
+    a_tau = raw["v_pk"]          # RAWBEGIN 第 4 列：PT 下是力矩指令幅值 [permil]
+    th = 2.0 * np.pi * f * j * DT
+    c = np.asarray(raw["cur"], dtype=float)
+    a_c, phi_c = _demod(th, c)
+    c_cmd = a_tau * np.sin(th)
+    c_fit = a_c * np.sin(th + np.radians(phi_c))
+    td_ms = -phi_c / (360.0 * f) * 1000.0 if f > 0 else float("nan")
+    return j, t, c_cmd, c, c_fit, a_c, phi_c, td_ms
+
+
+def plot_bode_pt(rows, out_png):
+    if not rows:
+        return
+    f = np.array([r["f_hz"] for r in rows])
+    ratio = np.array([r["ratio"] for r in rows])
+    phi = np.array([r["phi_I_deg"] for r in rows])
+    td = np.array([-r["phi_I_deg"] / (360.0 * r["f_hz"]) * 1000.0 for r in rows])
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(7.4, 6.8))
+    ax1.plot(f, ratio, "o-", color="#2ca02c", lw=1.6, ms=6, label="实测 A_cur/A_tau")
+    ax1.axhline(1.0, color="0.45", ls="--", lw=1.0, label="1.0 = 完全跟随")
+    ax1.axhline(0.707, color="#d62728", ls=":", lw=1.0, label="−3 dB = 0.707")
+    ax1.set_xscale("log")
+    ax1.set_ylabel("幅比 A_cur / A_tau")
+    ax1.grid(True, which="both", ls=":", alpha=0.5)
+    ax1.legend(loc="best", fontsize=9)
+    ax1.set_title("PT 力矩通道 0x6071 正弦 → 0x6078 电流")
+
+    ax2.plot(f, phi, "o-", color="#9467bd", lw=1.6, ms=6, label="实测 φ_I（相对力矩指令）")
+    ax2.axhline(0.0, color="0.45", ls="--", lw=1.0, label="0° = 同相")
+    ax2.axhline(-45.0, color="#d62728", ls=":", lw=1.0, label="一阶 −3 dB 点 = −45°")
+    ax2.set_xscale("log")
+    ax2.set_xlabel("频率 [Hz]")
+    ax2.set_ylabel("φ_I [deg]  (+ = 超前)")
+    ax2.grid(True, which="both", ls=":", alpha=0.5)
+    ax2.legend(loc="best", fontsize=9)
+    ax2b = ax2.twinx()
+    ax2b.plot(f, td, "s--", color="#8c564b", lw=1.0, ms=4, alpha=0.7)
+    ax2b.set_ylabel("等效延迟 T_d = −φ/360f [ms]", color="#8c564b")
+    ax2b.tick_params(axis="y", colors="#8c564b")
+
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+
+def plot_cur(raw, out_png):
+    """PT：力矩指令正弦 vs 电流反馈 0x6078（全窗 + 放大）。"""
+    j, t, c_cmd, c_fb, c_fit, a_c, phi_c, td = _cur_curves(raw)
+    f = raw["f"]
+    a_tau = raw["v_pk"]
+    ratio = a_c / a_tau if a_tau else float("nan")
+    t_end = float(t[-1])
+    td_d = np.linspace(0.0, t_end, 1601)
+    thd = 2.0 * np.pi * f * td_d
+    cmd_d = a_tau * np.sin(thd)
+    fit_d = a_c * np.sin(thd + np.radians(phi_c))
+    ncyc_total = max(1.0, f * t_end)
+    zoom_cyc = 4.0 if ncyc_total > 4.5 else max(1.0, round(ncyc_total / 2.0))
+    t_zoom = min(t_end, zoom_cyc / f)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.4, 6.2))
+    for ax in (ax1, ax2):
+        ax.plot(td_d, cmd_d, ls="--", color="0.25", lw=1.3, label="力矩指令 τ_cmd = A_tau·sin(2πf t)")
+        ax.plot(t, c_fb, color="#1f77b4", lw=0.7, marker=".", ms=2.5, alpha=0.55,
+                label="电流反馈 0x6078（RAW 4 ms 点）")
+        ax.plot(td_d, fit_d, color="#d62728", lw=1.5,
+                label=f"电流单频拟合 A={a_c:.1f}‰, φ={phi_c:+.1f}°")
+        ax.grid(True, ls=":", alpha=0.5)
+        ax.set_ylabel("力矩指令 / 电流 [permil]")
+        ax.set_xlim(0, t_zoom)
+    ax1.set_title(f"力矩指令 vs 电流反馈  idx={raw['idx']}  f={f:g} Hz  A_tau={a_tau:.1f}‰")
+    ax1.text(0.985, 0.95,
+             f"A_cur/A_tau = {ratio:.3f}\n相位 φ_I = {phi_c:+.1f}°\n等效延迟 T_d = {td:+.2f} ms",
+             transform=ax1.transAxes, ha="right", va="top", fontsize=9,
+             bbox=dict(boxstyle="round", fc="white", ec="0.7", alpha=0.9))
+    ax1.legend(loc="lower left", fontsize=7.5)
+    ax2.set_title(f"放大：前 {zoom_cyc:g} 个周期（0 ~ {t_zoom:.3g} s）", fontsize=10)
+    ax2.set_xlabel("时间（采样窗内） [s]")
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+
+def plot_cur_all(rows, raws, out_png):
+    n = len(rows)
+    if n == 0:
+        return
+    ncol = 2
+    nrow = (n + ncol - 1) // ncol
+    fig, axes = plt.subplots(nrow, ncol, figsize=(10.5, 2.05 * nrow + 0.6), squeeze=False)
+    for k, r in enumerate(rows):
+        ax = axes[k // ncol][k % ncol]
+        f = r["f_hz"]
+        raw = next((rr for rr in raws.values() if abs(rr["f"] - f) < 1e-6), None)
+        if raw is None:
+            ax.text(0.5, 0.5, f"{f:g} Hz：日志无 RAW 块", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=8)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.set_title(f"f = {f:g} Hz", fontsize=9)
+            continue
+        j, t, c_cmd, c_fb, c_fit, a_c, phi_c, td = _cur_curves(raw)
+        t1 = min(4.0, 4.0 / f)
+        td_d = np.linspace(0.0, t1, 401)
+        thd = 2.0 * np.pi * f * td_d
+        ax.plot(td_d, r["a_tau"] * np.sin(thd), ls="--", color="0.25", lw=1.0)
+        ax.plot(td_d, a_c * np.sin(thd + np.radians(phi_c)), color="#d62728", lw=1.3)
+        m = t <= t1 + 1e-9
+        ax.plot(t[m], c_fb[m], color="#1f77b4", lw=0.6, marker=".", ms=2, alpha=0.45)
+        ax.axhline(0, color="0.8", lw=0.6)
+        ax.grid(True, ls=":", alpha=0.45)
+        ax.set_xlim(0, t1)
+        ax.set_title(f"f = {f:g} Hz   A_cur/A_tau = {a_c / r['a_tau']:.3f}   φ_I = {phi_c:+.1f}°",
+                     fontsize=9)
+    for k in range(n, nrow * ncol):
+        axes[k // ncol][k % ncol].axis("off")
+    fig.suptitle("PT：力矩指令正弦（虚线） vs 电流反馈 0x6078（红：单频拟合；浅蓝：RAW）", fontsize=10)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+
+def plot_quality_pt(rows, out_png):
+    if not rows:
+        return
+    f = np.array([r["f_hz"] for r in rows])
+    apos = np.array([r["A_pos"] for r in rows])
+    a_cur = np.array([r["A_cur"] for r in rows])
+    c_pk = np.array([r["cur_pk"] for r in rows])
+    a_tau = np.array([r["a_tau"] for r in rows])
+
+    fig, ax = plt.subplots(2, 1, sharex=True, figsize=(7.4, 6.4))
+    ax[0].loglog(f, apos, "o-", color="#1f77b4", lw=1.5, ms=6, label="实测位置幅值 A_pos（臂应不动）")
+    ax[0].axhline(NOISE_POS, color="0.45", ls="--", lw=1.0, label=f"静止位置底噪 std = {NOISE_POS} counts")
+    ax[0].axhline(5.0 * COUNTS_PER_DEG, color="#d62728", ls=":", lw=1.0, label="位置安全线 5°")
+    for x, y in zip(f, apos):
+        ax[0].annotate(f"{y:.1f}", (x, y), textcoords="offset points", xytext=(0, 7), ha="center", fontsize=7)
+    ax[0].set_ylabel("A_pos [counts]")
+    ax[0].grid(True, which="both", ls=":", alpha=0.5)
+    ax[0].legend(loc="best", fontsize=8)
+    ax[0].set_title("PT 数据质量：臂是否被推动 / 电流基波与峰值")
+
+    ax[1].loglog(f, a_cur, "o-", color="#2ca02c", lw=1.5, ms=6, label="A_cur 电流基波")
+    ax[1].loglog(f, c_pk, "s--", color="#ff7f0e", lw=1.3, ms=5, label="cur_pk 电流峰值 |cur−基线|")
+    ax[1].loglog(f, a_tau, "^:", color="0.45", lw=1.2, ms=5, label="A_tau 指令幅值")
+    ax[1].set_xlabel("频率 [Hz]")
+    ax[1].set_ylabel("电流 / 指令 [permil]")
+    ax[1].grid(True, which="both", ls=":", alpha=0.5)
+    ax[1].legend(loc="best", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+
+
+def run_pt(rows, raws, outdir):
+    for idx, raw in sorted(raws.items()):
+        if len(raw["j"]) >= 8:
+            raw.update(demod_raw(raw))
+    cols = ["f_hz", "a_tau", "A_cur", "ratio", "phi_I_deg", "td_i_ms",
+            "A_pos", "phi_pos_deg", "pos_dc", "cur_dc", "cur_pk",
+            "A_pos_raw", "phi_raw", "A_cur_raw", "phi_I_raw"]
+    with open(outdir / "summary.csv", "w", newline="", encoding="utf-8") as fp:
+        w = csv.writer(fp)
+        w.writerow(cols)
+        for r in rows:
+            raw = next((rr for rr in raws.values() if abs(rr["f"] - r["f_hz"]) < 1e-6), None)
+            line = []
+            for k in cols:
+                if k in r:
+                    v = r[k]
+                    line.append(f"{v:.4f}" if isinstance(v, float) else v)
+                elif raw is not None and k in raw:
+                    line.append(f"{raw[k]:.4f}")
+                else:
+                    line.append("")
+            w.writerow(line)
+
+    plot_bode_pt(rows, outdir / "bode_cur.png")
+    for idx, raw in sorted(raws.items()):
+        if len(raw["j"]) >= 8:
+            plot_wave(raw, outdir / f"wave_f{idx}.png", pt=True)
+            plot_cur(raw, outdir / f"cur_f{idx}.png")
+    plot_cur_all(rows, raws, outdir / "cur_all.png")
+    plot_quality_pt(rows, outdir / "quality.png")
+
+    print(f"[PT 力矩通道] 频点汇总 {len(rows)} 个，原始波形块 {len(raws)} 个 -> {outdir}")
+    for r in rows:
+        print(f"  {r['f_hz']:5.1f} Hz  A_tau {r['a_tau']:6.1f}‰  A_cur {r['A_cur']:6.1f}‰"
+              f"  A_cur/A_tau {r['ratio']:.3f}  φ_I {r['phi_I_deg']:+7.2f}°"
+              f"  Td_I {r['td_i_ms']:+6.2f} ms  A_pos {r['A_pos']:6.1f} cts  φ_pos {r['phi_pos_deg']:+7.2f}°")
+    missing = [r["f_hz"] for r in rows
+               if not any(abs(rr["f"] - r["f_hz"]) < 1e-6 for rr in raws.values())]
+    if missing:
+        print("  注意：日志里缺这些频点的 RAW 块：" + ", ".join(f"{f:g} Hz" for f in missing))
+    for idx, raw in sorted(raws.items()):
+        if "A_cur_raw" in raw:
+            r = next((r for r in rows if abs(r["f_hz"] - raw["f"]) < 1e-6), None)
+            if r is not None:
+                print(f"  [RAW idx={idx} f={raw['f']:g} Hz] A_cur {raw['A_cur_raw']:.1f} vs 表 {r['A_cur']:.1f}"
+                      f"   φ_I {raw['phi_I_raw']:.2f} vs 表 {r['phi_I_deg']:.2f}"
+                      f"   A_pos {raw['A_pos_raw']:.1f} vs 表 {r['A_pos']:.1f}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="扫频测试日志解析与画图")
     ap.add_argument("log", help="串口日志文本（UTF-8 或 GBK）")
@@ -447,11 +686,15 @@ def main(argv=None):
     outdir.mkdir(parents=True, exist_ok=True)
 
     text = read_text(log_path)
-    rows, raws = parse_log(text)
+    is_pt = ("PT 力矩通道" in text) or ("0x6071 正弦力矩" in text)
+    rows, raws = parse_log(text, is_pt=is_pt)
 
     if not rows:
         print("没解析到 [SWEEP] 汇总行（是不是日志里没有跑完的扫频段？）")
         return 1
+
+    if is_pt:
+        return run_pt(rows, raws, outdir)
 
     # 原始波形复核（含速度反馈差分 + 单频解调）
     for idx, raw in sorted(raws.items()):

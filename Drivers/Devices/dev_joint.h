@@ -17,6 +17,7 @@
 /* ================ 一、运行模式（写 0x6060，读 0x6061） ================ */
 #define JOINT_MODE_PP       1       /* Profile Position（PP 支路用） */
 #define JOINT_MODE_PV       3       /* Profile Velocity（0x6502 bit5 已确认支持） */
+#define JOINT_MODE_PT       4       /* Profile Torque（PT 扫频用，11-14 标定已实测可用） */
 #define JOINT_MODE_IP       7       /* Interpolated Position */
 #define JOINT_MODE_CSP      8       /* Cyclic Sync Position */
 #define JOINT_MODE_CSV      9       /* Cyclic Sync Velocity */
@@ -89,14 +90,17 @@ uint32_t Dev_Joint_TpdoPosCount(void);      /* 已收到的位置帧数，用来判链路死活 
 int16_t  Dev_Joint_TpdoGetCur(void);        /* 0x6078 电流实际值 [‰ 额定]，500 Hz */
 uint32_t Dev_Joint_TpdoCurCount(void);      /* 电流帧数，为 0 说明 0x6078 没映射上 */
 
-/* ================ 六之二、RPDO1：速度指令通道 ================
+/* ================ 六之二、RPDO1：速度 / 力矩指令通道 ================
  * 出厂映射就是 {0x6040 控制字(16), 0x60FF 目标速度(32), 0x6060 模式(8)}，共 7 字节，
  * 正好是 PV 力控要的三样东西，正常情况下不用改映射。
- * 只能写 SDO 一次（setup），之后每拍一次 Dev_Joint_Rpdo1Send，零阻塞。
+ * PT 扫频用 SetupTorque：映射改 {控制字(16), 0x6071 目标力矩(16), 模式(8)}，5 字节帧。
+ * 只能写 SDO 一次（setup），之后每拍一次 Rpdo1Send / Rpdo1SendTorque，零阻塞。
  * setup 内部会退 PreOp 再回来，所以必须在 NMT Start 之前调用。成功返回 1。
  */
 uint8_t  Dev_Joint_Rpdo1SetupVel(void);
+uint8_t  Dev_Joint_Rpdo1SetupTorque(void);  /* PT: 映射 {控制字, 0x6071 目标力矩(16), 模式}，5 字节 */
 uint8_t  Dev_Joint_Rpdo1Send(uint16_t cw, int32_t vel, int8_t mode);
+uint8_t  Dev_Joint_Rpdo1SendTorque(uint16_t cw, int16_t tau, int8_t mode); /* 5 字节 [cw|tau|mode] */
 uint8_t  Dev_Joint_RpdoNeedSync(void);      /* 1 = 传输类型没能改成 255，每拍要补一帧 SYNC */
 uint32_t Dev_Joint_RpdoSendCount(void);
 uint8_t  Dev_Joint_SyncSend(void);           /* SYNC 广播，仅传输类型改不成 255 时用 */

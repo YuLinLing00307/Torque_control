@@ -1,7 +1,25 @@
-# 扫频实验数据（PV 速度通道频响）
+# 扫频实验数据（PV 速度通道 / PT 力矩通道）
 
-测的是 **PV 速度模式** 的通道：`0x60FF` 正弦速度指令 → `0x6064` 实际位置 / `0x6078` 实际电流。
-不走力环（不经过 Kp=60 位置环、导纳递推、jerk 限幅、软限位），固件开关 `APP_JOINT_SWEEP=1`。
+固件开着扫频测试 proc `APP_JOINT_SWEEP=1`（`app_joint.h`），不进力环；通道由 `SWEEP_CH_PT` 选择：
+
+| `SWEEP_CH_PT` | 通道 | 指令 → 观测 | 状态 |
+|---:|---|---|---|
+| **1（当前）** | PT 力矩 | `0x6071` 正弦力矩（模式 4，RPDO1 5 字节 `{0x6040,0x6071,0x6060}`，`0x6087=3e7`）→ `0x6078` 电流 / `0x6064` 位置 | **新增，待上机** |
+| 0 | PV 速度 | `0x60FF` 正弦速度（RPDO1 7 字节，`0x6083/0x6084=3e7`）→ `0x6064` 位置 / `0x6078` 电流 | 已上机五次、10/10 点跑通（`run5` 日志） |
+
+脚本 `plot_sweep.py` 按日志标题自动识别通道（含「PT 力矩通道」/「0x6071 正弦力矩」走 PT，否则 PV），直接：`python plot_sweep.py <log>`。
+
+## PT 力矩通道（当前固件，待上机）
+
+- `SWEEP_TAU_LIST` = 全 10 点 **30 permil**（≈0.94 N·m，32.1‰/N·m）**幅值恒定**，不做 α 缩放；小于减速器静摩擦 3.1~3.2 N·m，预期臂靠摩擦站住不动，位置限值每点只留 5°（`SWEEP_POS_MARGIN`）。
+- 启动流程：`0x6060=4`（PT）并读 `0x6061` 确认；`0x6087=3e7`（跳过 0x6083/0x6084）→ 出厂 1000‰/s 会把 40 Hz ±30‰ 正弦（斜率峰 7540‰/s）削顶；`0x6072=1000`；RPDO1 映射 `{0x6040,0x6071,0x6060}`、传输类型 255；使能前/后/NMT Start 后各 SDO 写一次 `0x6071=0`（PreOp 下 RPDO 无效）。
+- 停机：先连发 5 帧力矩 0 再 `HAL_Delay(150)` → `0x06`；诊断读回 `0x6071`；汇总打印力矩指令峰值。
+- 日志标题：`扫频结果 n/N 点：0x6071 正弦力矩 -> 0x6078 电流 / 0x6064 位置`，表列 `f A_tau A_cur A_cur/A_tau phi_I Td_I | A_pos phi_pos`；RAW 仍为 `j, pos-pos_ref, cur`（PT 无速度反馈，不做速度解调）。
+- 输出：`summary.csv`（`f_hz,a_tau,A_cur,ratio,phi_I_deg,td_i_ms,A_pos,phi_pos_deg,pos_dc,cur_dc,cur_pk,A_pos_raw,phi_raw,A_cur_raw,phi_I_raw`）、`bode_cur.png`（A_cur/A_tau、φ_I、−3 dB 0.707 / −45° 参考线、右轴 T_d）、`cur_f<idx>.png`（指令力矩 vs `0x6078` 电流反馈，全窗+放大）、`cur_all.png`（10 格总览）、`wave_f<idx>.png`（`pos-pos_ref`）、`quality.png`（A_pos 对比底噪/5° 线、A_cur 对比 cur_pk 与 A_tau）。
+- 上机要看：臂是否不动；`cur_f*.png` 里 `0x6078` 是否跟随 `0x6071` 正弦（确认模式 4 / 5 字节 RPDO 生效）；电流幅相与 Td_I。
+- 跑完 PT 若要回到 PV：`SWEEP_CH_PT` 改 `0u`；测完所有扫频：`APP_JOINT_SWEEP` 改 `0u`。
+
+## PV 速度通道（已跑通）
 
 ## 固件怎么跑
 

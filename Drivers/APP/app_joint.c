@@ -1494,12 +1494,16 @@ static void Adm_Lat_Task(void)
 #endif   /* APP_JOINT_LAT != 0 */
 
 /* =====================================================================
- *  四之五、扫频测试（APP_JOINT_SWEEP = 1）
+ *  四之五、扫频测试（APP_JOINT_SWEEP = 1，通道由 SWEEP_CH_PT 选）
  *
- *  不走力环递推。启动流程跑完（使能 / PV / TPDO + RPDO 通）后，按频点表
- *  把正弦速度直接写进 s_pvfc_vel -> 0x60FF，绕过 Kp=60、导纳递推、
- *  jerk 限幅和软限位。被测对象就是 PV 速度通道：
- *      输入 0x60FF 速度指令 -> 输出 0x6064 位置、0x6078 电流
+ *  不走力环递推。启动流程跑完（使能 / 模式 / TPDO + RPDO 通）后，按频点表
+ *  开正弦，绕过 Kp=60、导纳递推、jerk 限幅和软限位：
+ *    SWEEP_CH_PT = 0（PV）：s_pvfc_vel -> RPDO 0x60FF 速度指令
+ *        输入 0x60FF 速度指令 -> 输出 0x6064 位置、0x6078 电流
+ *    SWEEP_CH_PT = 1（PT）：s_sw_tau -> RPDO 0x6071 力矩指令（模式 4）
+ *        输入 0x6071 力矩指令 -> 输出 0x6078 电流、0x6064 位置
+ *        ±30 permil ≈ ±0.94 N.m < 减速器静摩擦 3.1~3.2 N.m，臂不动；
+ *        NJ70 在减速器后读不到被静摩擦吃掉的力矩，所以输出看 0x6078。
  *
  *  每个频点：先静置 SWEEP_REST_MS，再采 SWEEP_CAP_MS。采样窗里 500 Hz
  *  每拍发 A*sin(2*pi*f*j*T)，同一拍把位置、电流与 sin/cos 相乘累加，
@@ -1517,7 +1521,11 @@ static void Adm_Lat_Task(void)
 #if (APP_JOINT_SWEEP != 0u)
 
 static const float s_sw_f[SWEEP_NF] = SWEEP_FREQ_LIST;
-static const float s_sw_a[SWEEP_NF] = SWEEP_VEL_LIST;
+#if (SWEEP_CH_PT != 0u)
+static const float s_sw_a[SWEEP_NF] = SWEEP_TAU_LIST;   /* PT: 力矩幅值 [permil] */
+#else
+static const float s_sw_a[SWEEP_NF] = SWEEP_VEL_LIST;   /* PV: 速度幅值 [counts/s] */
+#endif
 
 static uint32_t s_sw_t      = 0u;    /* RUN 之后过了几拍 @500 Hz */
 static uint8_t  s_sw_fin    = 0u;    /* 已采完的频点数 0..SWEEP_NF */
@@ -1528,6 +1536,10 @@ static int32_t  s_sw_b0sum  = 0;     /* 等待段电流累加，算基线 */
 static uint16_t s_sw_b0n    = 0u;
 static float    s_sw_cur0   = 0.0f;  /* 电流基线 [permil] = 等待段平均 */
 static uint32_t s_sw_live_t = 0u;    /* 进度打印计时 */
+#if (SWEEP_CH_PT != 0u)
+static volatile int16_t s_sw_tau = 0; /* PT：当前拍力矩指令 [permil]，ISR 写主循环读 */
+static volatile int16_t s_sw_tpk = 0; /* PT：力矩指令 |峰值| [permil] */
+#endif
 
 /* 一个采样窗的正交和：j==0 清 0，j==SWEEP_CAP_N-1 结算 */
 static float s_sw_ps, s_sw_pc;       /* 位置: sum(p*sin), sum(p*cos) */
@@ -1592,14 +1604,23 @@ static void Adm_SweepReset(void)
     s_sw_rn     = 0u;
     s_sw_ri     = 0xFFu;
     s_sw_rdone  = 0u;
+#if (SWEEP_CH_PT != 0u)
+    s_sw_tau    = 0;
+    s_sw_tpk    = 0;
+#endif
 
     for (i = 0u; i < SWEEP_NF; i++)
     {
+#if (SWEEP_CH_PT != 0u)
+        /* PT：臂靠静摩擦站住，期望位置不动，只留 5 deg 余量 */
+        s_sw_plim[i] = (int32_t)SWEEP_POS_MARGIN;
+#else
         /* 单边摆幅 2*theta = A/(pi*f)（theta = A/(2*pi*f)），再加 5 deg 余量。
          * 1 Hz：27815 + 7282 = 35097 counts（24.1 deg）。12-19 第二版这里多乘了
          * 一个 2（写成 2*A/(pi*f)），限值翻倍成 43 deg，已修正。 */
         s_sw_plim[i] = (int32_t)(s_sw_a[i] / (3.14159265f * s_sw_f[i])
                                  + (float)SWEEP_POS_MARGIN);
+#endif
         s_sw_cpk[i]  = 0;
     }
 }
@@ -1691,6 +1712,9 @@ static void Adm_SweepBeat(void)
         s_sw_b0n++;
         s_sw_cur0 = (float)s_sw_b0sum / (float)s_sw_b0n;
         s_pvfc_vel = 0.0f;
+#if (SWEEP_CH_PT != 0u)
+        s_sw_tau = 0;
+#endif
         s_pvfc_seq++;
         return;
     }
@@ -1699,6 +1723,9 @@ static void Adm_SweepBeat(void)
     if (idx >= SWEEP_NF)
     {
         s_pvfc_vel = 0.0f;
+#if (SWEEP_CH_PT != 0u)
+        s_sw_tau = 0;
+#endif
         s_pvfc_seq++;
         return;
     }
@@ -1707,6 +1734,9 @@ static void Adm_SweepBeat(void)
     if (r < SWEEP_REST_N)
     {
         s_pvfc_vel = 0.0f;
+#if (SWEEP_CH_PT != 0u)
+        s_sw_tau = 0;
+#endif
         s_pvfc_seq++;
         return;
     }
@@ -1756,9 +1786,25 @@ static void Adm_SweepBeat(void)
             if (df > (float)s_sw_cpk[idx]) s_sw_cpk[idx] = (int16_t)df;
         }
 
+#if (SWEEP_CH_PT != 0u)
+        {
+            float tf = a * sn;
+            int16_t ti;
+            int32_t ta;
+
+            if (tf >  32767.0f) tf =  32767.0f;
+            if (tf < -32767.0f) tf = -32767.0f;
+            ti = (int16_t)tf;
+            s_sw_tau = ti;
+            ta = (int32_t)ti;
+            if (ta < 0) ta = -ta;
+            if (ta > (int32_t)s_sw_tpk) s_sw_tpk = (int16_t)ta;
+        }
+#else
         s_pvfc_vel = a * sn;
         if (s_pvfc_vel >  s_pvfc_vel_pk) s_pvfc_vel_pk =  s_pvfc_vel;
         if (s_pvfc_vel < -s_pvfc_vel_pk) s_pvfc_vel_pk = -s_pvfc_vel;
+#endif
         s_pvfc_seq++;
 
         if (j == (uint16_t)(SWEEP_CAP_N - 1u))
@@ -1785,7 +1831,7 @@ static void Adm_SweepBeat(void)
 }
 
 /* 把某频点的原始反馈波形吐成 CSV 行（PC 端 plot_sweep.py 解析）：
- *   RAWBEGIN,<idx>,<f_Hz>,<v_pk>,<n>,<div>
+ *   RAWBEGIN,<idx>,<f_Hz>,<a_pk>,<n>,<div>   a_pk: PV 是 counts/s，PT 是 permil
  *   RAWCSV,<j>,<pos-pos_ref>,<cur>     j = 采样窗拍号（每 div 拍一行）
  *   RAWEND
  * 1000 行约 15 KB，115200 下约 1.4 s，靠下一频点 REST 2.5 s 静置段兜住。 */
@@ -1826,6 +1872,28 @@ static void Adm_SweepReport(void)
         return;
     }
 
+#if (SWEEP_CH_PT != 0u)
+    printf("\r\n[SWEEP] ---- 扫频结果 %u/%u 点：0x6071 正弦力矩 -> 0x6078 电流 / 0x6064 位置 ----\r\n",
+           (unsigned)s_sw_fin, (unsigned)SWEEP_NF);
+    printf("[SWEEP] phi_I = 电流相对力矩指令正弦的相位 [deg]，0 = 同相，负 = 滞后；纯滞后 T_d -> -360*f*T_d\r\n");
+    printf("[SWEEP] A_cur/A_tau = 电流基波/指令幅值；一阶 -3 dB 点 = 0.707、-45 deg\r\n");
+    printf("[SWEEP]    f[Hz]  A_tau[permil]  A_cur[permil]  A_cur/A_tau  phi_I[deg]  Td_I[ms] | A_pos[cts]  phi_pos[deg]\r\n");
+
+    for (i = 0u; i < s_sw_fin; i++)
+    {
+        float f, ratio, td;
+
+        f     = s_sw_f[i];
+        ratio = (s_sw_a[i] > 0.5f) ? (s_sw_ca[i] / s_sw_a[i]) : 0.0f;
+        td    = (f > 0.0f) ? (-s_sw_cp[i] / (360.0f * f) * 1000.0f) : 0.0f;
+
+        printf("[SWEEP] %8.1f %12.1f %13.1f %11.3f %10.1f %9.2f | %10.1f %11.1f\r\n",
+               (double)f, (double)s_sw_a[i], (double)s_sw_ca[i], (double)ratio,
+               (double)s_sw_cp[i], (double)td, (double)s_sw_pa[i], (double)s_sw_pp[i]);
+    }
+
+    printf("[SWEEP] 窗内直流（位置应 ≈ 0 才算臂没动；电流 = 直流分量；cur_pk = 该点 |cur-基线| 峰值）：\r\n");
+#else
     printf("\r\n[SWEEP] ---- 扫频结果 %u/%u 点：0x60FF 正弦速度 -> 0x6064 位置 / 0x6078 电流 ----\r\n",
            (unsigned)s_sw_fin, (unsigned)SWEEP_NF);
     printf("[SWEEP] phi = 位置相对速度正弦的相位 [deg]，+ = 超前；纯积分 = -90\r\n");
@@ -1852,6 +1920,7 @@ static void Adm_SweepReport(void)
 
     printf("[SWEEP] 窗内直流（位置 = 位移幅 A/(2*pi*f)：正弦积分必然的单边偏置，不是 0；\r\n");
     printf("[SWEEP]           电流 = 保持重力/摩擦的静态分量；cur_pk = 该点 |cur-基线| 峰值）：\r\n");
+#endif
     for (i = 0u; i < s_sw_fin; i++)
     {
         printf("[SWEEP] %8.1f Hz   pos %+10.1f counts   cur %+9.1f permil   cur_pk %6d permil\r\n",
@@ -1936,10 +2005,17 @@ static void Adm_SweepTask(void)
             printf("f=%4.1f Hz j=%4u  ", (double)s_sw_f[s_sw_lp], (unsigned)s_sw_lj);
         else
             printf("等待/静置       ");
+#if (SWEEP_CH_PT != 0u)
+        printf("tau %+5d permil  pos %+8ld  cur %+5d permil\r\n",
+               (int)s_sw_tau,
+               (long)(s_adm_pos_fdb - s_adm_pos_ref),
+               (int)Dev_Joint_TpdoGetCur());
+#else
         printf("vel %+8ld cts/s  pos %+8ld  cur %+5d permil\r\n",
                (long)(int32_t)s_pvfc_vel,
                (long)(s_adm_pos_fdb - s_adm_pos_ref),
                (int)Dev_Joint_TpdoGetCur());
+#endif
     }
 }
 
@@ -1983,8 +2059,13 @@ static void App_Joint_Adm_Isr(void)
     /* RPDO 在这里发。Bsp_Can_SendData 已去掉 20000 次忙等，
      * 没有空 mailbox 时立刻返回，不会把 SysTick 压住。
      * Adm_Solve100 已在算完速度指令后自增 s_pvfc_seq，这里只管发帧。 */
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+    if (Dev_Joint_Rpdo1SendTorque(CW_ENABLE_OPERATION, s_sw_tau,
+                                  (int8_t)JOINT_MODE_PT) != 0u)
+#else
     if (Dev_Joint_Rpdo1Send(CW_ENABLE_OPERATION, (int32_t)s_pvfc_vel,
                             (int8_t)JOINT_MODE_PV) != 0u)
+#endif
     {
         s_pvfc_txok++;
     }
@@ -2021,9 +2102,16 @@ static void App_Joint_Adm_Step(void)
 #if (APP_JOINT_LAT != 0u)
         printf("\r\n[ADM] ===== 延迟测试启动（PV 速度模式 · 0x60FF 阶跃）=====\r\n");
 #elif (APP_JOINT_SWEEP != 0u)
+#if (SWEEP_CH_PT != 0u)
+        printf("\r\n[SWEEP] ===== 扫频测试启动（PT 力矩通道：0x6071 正弦 -> 0x6078 电流 / 0x6064 位置）=====\r\n");
+        printf("[SWEEP] 力矩指令直接进 0x6071（模式 4，绕过速度环），不走 Kp / 导纳 / jerk；幅值 %.0f permil（约 %.2f N.m），位置限值 %ld counts，电流限值 %d permil\r\n",
+               (double)s_sw_a[0], (double)(s_sw_a[0] / 32.1f),
+               (long)DEG_TO_COUNT(5.0f), (int)SWEEP_CUR_MAX);
+#else
         printf("\r\n[SWEEP] ===== 扫频测试启动（PV 速度通道：0x60FF 正弦 -> 0x6064 / 0x6078）=====\r\n");
         printf("[SWEEP] 速度指令直接进 0x60FF，不走 Kp / 导纳 / jerk；位置限值 = 每点 2*位移幅+5 deg，电流限值 %d permil\r\n",
                (int)SWEEP_CUR_MAX);
+#endif
 #else
 #if (APP_JOINT_PVFC != 0u)
         printf("\r\n[ADM] ===== 力控模式启动（PV 速度流 · %u Hz 递推）=====\r\n",
@@ -2089,6 +2177,7 @@ static void App_Joint_Adm_Step(void)
             if (v & 0x0001u) printf(" PP");
             if (v & 0x0002u) printf(" VL");
             if (v & 0x0004u) printf(" PV");
+            if (v & 0x0008u) printf(" TQ");
             if (v & 0x0020u) printf(" IP");
             if (v & 0x0040u) printf(" CSP");
             if (v & 0x0080u) printf(" CSV");
@@ -2105,11 +2194,19 @@ static void App_Joint_Adm_Step(void)
             printf("[ADM] 原运行模式 0x6060 = %d（仅记录）\r\n", (int)s_adm_mode_old);
         }
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        if (!Adm_Wr(OD_MODES_OF_OPERATION, 0u, JOINT_MODE_PT, 1u))
+        {
+            Adm_Fail("写 0x6060 = 4 (PT 力矩模式) 失败");
+            return;
+        }
+#else
         if (!Adm_Wr(OD_MODES_OF_OPERATION, 0u, JOINT_MODE_PV, 1u))
         {
             Adm_Fail("写 0x6060 = 3 (PV 速度模式) 失败");
             return;
         }
+#endif
 #else
         if (!Adm_Wr(OD_MODES_OF_OPERATION, 0u, JOINT_MODE_PP, 1u))
         {
@@ -2127,6 +2224,15 @@ static void App_Joint_Adm_Step(void)
             return;
         }
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        printf("[ADM] 模式确认 %d (%s)\r\n", (int)(int8_t)v,
+               ((int8_t)v == JOINT_MODE_PT) ? "PT 力矩模式" : "不是 PT！");
+        if ((int8_t)v != JOINT_MODE_PT)
+        {
+            Adm_Fail("模式没有切到 4 (PT)");
+            return;
+        }
+#else
         printf("[ADM] 模式确认 %d (%s)\r\n", (int)(int8_t)v,
                ((int8_t)v == JOINT_MODE_PV) ? "PV 速度模式" : "不是 PV！");
         if ((int8_t)v != JOINT_MODE_PV)
@@ -2134,6 +2240,7 @@ static void App_Joint_Adm_Step(void)
             Adm_Fail("模式没有切到 3 (PV)");
             return;
         }
+#endif
 #else
         printf("[ADM] 模式确认 %d (%s)\r\n", (int)(int8_t)v,
                ((int8_t)v == JOINT_MODE_PP) ? "PP 轮廓位置模式" : "不是 PP！");
@@ -2147,6 +2254,21 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 5u:
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        /* PT 模式不用 0x6081 轮廓速度，这是 PV/PP 的。PT 要设 0x6087 力矩上升斜率：
+         * 出厂 1000 permil/s，40 Hz ±30 permil 正弦斜率峰 2*pi*40*30 = 7540 permil/s，
+         * 1000 会把正弦削成三角波，测到的是斜率限幅不是电流环。 */
+        if (!Adm_Wr(OD_TORQUE_SLOPE, 0u, (uint32_t)SWEEP_TORQUE_SLOPE, 4u))
+        {
+            printf("[WARN] 写 0x6087 失败 abort=0x%08lX\r\n",
+                   (unsigned long)Dev_Joint_SdoAbortCode());
+        }
+        else if (Adm_Rd(OD_TORQUE_SLOPE, 0u, &v))
+        {
+            printf("[ADM] 0x6087 力矩上升斜率 = %lu permil/s（PT 扫频）\r\n",
+                   (unsigned long)v);
+        }
+#else
         /* 0x6081 轮廓速度：设成 ADM_PROF_VEL = 45000 counts/s，远高于递推的单拍跳变上限。
          * 只是给 PP 规划器一个上限，真正约束速度的是我们自己的递推。 */
         if (!Adm_Wr(OD_PROFILE_VELOCITY, 0u, (uint32_t)ADM_PROF_VEL, 4u))
@@ -2158,6 +2280,7 @@ static void App_Joint_Adm_Step(void)
         {
             printf("[ADM] 0x6081 轮廓速度 = %lu counts/s\r\n", (unsigned long)v);
         }
+#endif
         s_adm_step = 6u;
         break;
 
@@ -2165,6 +2288,8 @@ static void App_Joint_Adm_Step(void)
         /* 0x6083/0x6084：PP 每 ADM_STR_MS 换一次点，一个点在 40 ms 内要走完
          * 520 counts，加速度下限就是 4d/T^2 = 1.3e6，没有余量可省。
          * 减速度单独给，见头文件 ADM_PROF_DECEL 的取值表。 */
+#if !((APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u))
+        /* PT 模式下 0x6083/0x6084 用不到（速度轮廓参数），整段跳过；后面只写 0x6072 */
 #if (APP_JOINT_PVFC != 0u)
         /* PV 下 0x6083/0x6084 是"目标速度的爬升率"，不是换点用的。
          * 探针实测 1e6 时 0->10 deg/s 要 14.56 ms，把整条上升沿压死；
@@ -2209,6 +2334,7 @@ static void App_Joint_Adm_Step(void)
 #endif
         if (Adm_Rd(OD_PROFILE_DECEL, 0u, &v))
             printf("[ADM] 0x6084 轮廓减速度 = %lu counts/s^2\r\n", (unsigned long)v);
+#endif
 
         /* ---- 0x6072 最大力矩：以前这里没写，是个隐患 ----
          * 出厂 2‰（电机纹丝不动），力控能跑全靠上一轮 PV 探针留下的 1000‰，
@@ -2240,6 +2366,15 @@ static void App_Joint_Adm_Step(void)
             return;
         }
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        /* RPDO1 = {控制字, 目标力矩 0x6071, 模式}，5 字节。函数内部自己退 PreOp
+         * 再回来，传输类型会试着改 255（收到就生效）；改不动就每拍补一帧 SYNC。 */
+        if (Dev_Joint_Rpdo1SetupTorque() == 0u)
+        {
+            Adm_Fail("RPDO1 力矩通道配置失败（力矩下发不通就出不了力）");
+            return;
+        }
+#else
         /* RPDO1 = {控制字, 目标速度, 模式}，7 字节。函数内部自己退 PreOp 再回来，
          * 传输类型会试着改 255（收到就生效）；改不动就每拍补一帧 SYNC。 */
         if (Dev_Joint_Rpdo1SetupVel() == 0u)
@@ -2247,6 +2382,7 @@ static void App_Joint_Adm_Step(void)
             Adm_Fail("RPDO1 速度通道配置失败（速度下发不通就出不了力）");
             return;
         }
+#endif
 #endif
         s_adm_step = 8u;
         break;
@@ -2268,14 +2404,29 @@ static void App_Joint_Adm_Step(void)
         s_adm_delta_vel = 0.0f;
         s_adm_tau_grav  = App_Joint_GetGravityTorque(s_adm_pos_fdb);
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        printf("[ADM] 失能态位置 %ld counts (%.2f deg)，预置 0x6071=0\r\n",
+               (long)s_adm_pos_ref, (double)COUNT_TO_DEG(s_adm_pos_ref));
+#else
         printf("[ADM] 失能态位置 %ld counts (%.2f deg)，预置 0x60FF=0\r\n",
                (long)s_adm_pos_ref, (double)COUNT_TO_DEG(s_adm_pos_ref));
+#endif
 #else
         printf("[ADM] 失能态位置 %ld counts (%.2f deg)，预置 0x607A\r\n",
                (long)s_adm_pos_ref, (double)COUNT_TO_DEG(s_adm_pos_ref));
 #endif
 
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        /* PT 下改为把目标力矩清零。必须用 SDO：此刻还在 PreOp，RPDO 帧会被
+         * 驱动器直接丢掉，等 NMT Start 之后 0x6071 还是旧值，使能就会按它出力。 */
+        s_sw_tau = 0;
+        if (!Adm_Wr(OD_TARGET_TORQUE, 0u, 0u, 2u))
+        {
+            printf("[WARN] 使能前写 0x6071=0 失败 abort=0x%08lX，继续\r\n",
+                   (unsigned long)Dev_Joint_SdoAbortCode());
+        }
+#else
         /* PV 下没有"预置目标位置"这回事，改为把目标速度清零。
          * 必须用 SDO：此刻还在 PreOp，RPDO 帧会被驱动器直接丢掉，
          * 等 NMT Start 之后 0x60FF 还是旧值，使能就会按那个速度跑。 */
@@ -2286,6 +2437,7 @@ static void App_Joint_Adm_Step(void)
             printf("[WARN] 使能前写 0x60FF=0 失败 abort=0x%08lX，继续\r\n",
                    (unsigned long)Dev_Joint_SdoAbortCode());
         }
+#endif
 #else
         if (Adm_PpSend(s_adm_pos_ref) == 0u)
         {
@@ -2350,11 +2502,20 @@ static void App_Joint_Adm_Step(void)
         s_pvfc_seq    = 0u;
         s_pvfc_vel_pk = 0.0f;
         s_pvfc_cmd_prev = (float)s_adm_pos_ref;
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        s_sw_tau = 0;
+        if (!Adm_Wr(OD_TARGET_TORQUE, 0u, 0u, 2u))
+        {
+            Adm_Fail("使能后写 0x6071=0 失败");
+            return;
+        }
+#else
         if (!Adm_Wr(OD_TARGET_VELOCITY, 0u, 0u, 4u))
         {
             Adm_Fail("使能后写 0x60FF=0 失败");
             return;
         }
+#endif
 #else
         if (Adm_PpSend(s_adm_pos_ref) == 0u)
         {
@@ -2373,10 +2534,16 @@ static void App_Joint_Adm_Step(void)
         HAL_Delay(20u);
 
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        /* PT：进 Operational 后再确认一次目标力矩 0，然后放开控制环；
+         * 此时 RPDO 已通，ISR 每 2 ms 用 s_sw_tau 覆盖。 */
+        Adm_Wr(OD_TARGET_TORQUE, 0u, 0u, 2u);
+#else
         /* 进 Operational 之后再确认一次目标速度为 0，然后才放开控制环。
          * 此时 RPDO 已通，TIM3 ISR 每 2 ms 会用真实速度指令覆盖它，这一帧
          * 只是保证"从静止开始"，不会带着上一轮的残留速度启动。 */
         Adm_Wr(OD_TARGET_VELOCITY, 0u, 0u, 4u);
+#endif
 #endif
 
         s_adm_beat      = 0u;
@@ -2496,9 +2663,17 @@ static void App_Joint_Adm_Step(void)
 #if (APP_JOINT_LAT != 0u)
         printf("[LAT] 已启动：静置 %u ms 后开始，KEY0 随时停\r\n", (unsigned)LAT_SETTLE_MS);
 #elif (APP_JOINT_SWEEP != 0u)
+#if (SWEEP_CH_PT != 0u)
+        printf("[SWEEP] 已启动（PT 力矩通道 0x6071）：静置 %u ms，然后 %u 个频点 x (停 %u ms + 采 %u ms)；跑完自动停，KEY0 随时停\r\n",
+               (unsigned)SWEEP_WAIT_MS, (unsigned)SWEEP_NF,
+               (unsigned)SWEEP_REST_MS, (unsigned)SWEEP_CAP_MS);
+        printf("[SWEEP] 幅值恒定 %.0f permil（约 %.2f N.m）；臂靠静摩擦站住不应动，位置越 ±%.0f deg 即停\r\n",
+               (double)s_sw_a[0], (double)(s_sw_a[0] / 32.1f), 5.0);
+#else
         printf("[SWEEP] 已启动：静置 %u ms，然后 %u 个频点 x (停 %u ms + 采 %u ms)；跑完自动停，KEY0 随时停\r\n",
                (unsigned)SWEEP_WAIT_MS, (unsigned)SWEEP_NF,
                (unsigned)SWEEP_REST_MS, (unsigned)SWEEP_CAP_MS);
+#endif
         if (Dev_Joint_TpdoCurCount() == 0u)
             printf("[SWEEP] !! 0x6078 电流帧一帧没收到，电流那几列会全是 0\r\n");
 #else
@@ -2623,10 +2798,18 @@ void App_Joint_Adm_Stop(void)
             if (Adm_Rd(OD_POSITION_ACTUAL, 0u, &v)) s_adm_pos_fdb = (int32_t)v;
             for (i = 0u; i < 5u; i++)
             {
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+                Dev_Joint_Rpdo1SendTorque(CW_ENABLE_OPERATION, 0, (int8_t)JOINT_MODE_PT);
+#else
                 Dev_Joint_Rpdo1Send(CW_ENABLE_OPERATION, 0, (int8_t)JOINT_MODE_PV);
+#endif
                 HAL_Delay(2u);
             }
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+            printf("[ADM] 已连发 5 帧 力矩=0，等 150 ms\r\n");
+#else
             printf("[ADM] 已连发 5 帧 vel=0，等 150 ms 刹住\r\n");
+#endif
             HAL_Delay(150u);
         }
 #else
@@ -2667,6 +2850,13 @@ void App_Joint_Adm_Stop(void)
         }
 
 #if (APP_JOINT_PVFC != 0u)
+#if (APP_JOINT_SWEEP != 0u) && (SWEEP_CH_PT != 0u)
+        /* PT：确认目标力矩已清 0 */
+        if (Adm_Rd(OD_TARGET_TORQUE, 0u, &v))
+            printf("[ADM] 0x6071 目标力矩 = %d permil\r\n", (int)(int16_t)v);
+        else
+            printf("[ADM] 0x6071 读失败\r\n");
+#else
         /* PV 下 0x607A 根本没人写，读到的是上一轮 PP 的残留值，
          * 拿它和 0x6064 相减只会让人以为“差了 7000 counts 没跟上”。
          * 真正该看的是目标速度有没有清零。 */
@@ -2675,6 +2865,7 @@ void App_Joint_Adm_Stop(void)
                    (long)(int32_t)v);
         else
             printf("[ADM] 0x60FF 读失败\r\n");
+#endif
 #else
         if (Adm_Rd(OD_TARGET_POSITION, 0u, &v))
             printf("[ADM] 0x607A 目标 = %ld  0x6064 实际 = %ld  差 %+ld counts\r\n",
@@ -2736,9 +2927,15 @@ void App_Joint_Adm_Stop(void)
         printf("[SWEEP] 递推 %lu 拍(%u Hz) / RPDO 速度帧 成功 %lu 次 / 失败 %lu 次\r\n",
                (unsigned long)s_adm_beat, (unsigned)(ADM_ISR_HZ / ADM_SUB),
                (unsigned long)s_pvfc_txok, (unsigned long)s_pvfc_txbad);
+#if (SWEEP_CH_PT != 0u)
+        printf("[SWEEP] 力矩指令峰值 %d permil (%.2f N.m，PT 标定 32.1 permil/N.m)，0x6072 上限 %u permil\r\n",
+               (int)s_sw_tpk, (double)((float)s_sw_tpk / 32.1f),
+               (unsigned)ADM_MAX_TORQUE_PERMIL);
+#else
         printf("[SWEEP] 速度指令峰值 %ld counts/s (%.2f deg/s)，上限 %.0f\r\n",
                (long)(int32_t)s_pvfc_vel_pk,
                (double)COUNT_TO_DEG((int32_t)s_pvfc_vel_pk), (double)PVFC_VEL_MAX);
+#endif
         Adm_SweepReport();
         Adm_SweepRawDumpTail();
 #else
