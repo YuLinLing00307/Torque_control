@@ -33,6 +33,8 @@ extern TIM_HandleTypeDef htim3;
 #define ADM_STOP_STEP      6u    /* 启动流程失败 */
 #define ADM_STOP_DRV_FAULT 7u    /* 驱动器自身故障（0x6041 bit3）*/
 #define ADM_STOP_NOCT      8u    /* 力控：走了很远还没读到力，挡块不在范围内 */
+#define ADM_STOP_SWEEP     9u    /* 扫频：位置或电流超安全线 */
+#define ADM_STOP_DONE      10u   /* 扫频：全部频点跑完 */
 
 /* ---- 扫角自检参数（重拟合重力矩时用，日常不跑）---- */
 #define TEST_STEP_MS       300u
@@ -1491,6 +1493,453 @@ static void Adm_Lat_Task(void)
 
 #endif   /* APP_JOINT_LAT != 0 */
 
+/* =====================================================================
+ *  四之五、扫频测试（APP_JOINT_SWEEP = 1）
+ *
+ *  不走力环递推。启动流程跑完（使能 / PV / TPDO + RPDO 通）后，按频点表
+ *  把正弦速度直接写进 s_pvfc_vel -> 0x60FF，绕过 Kp=60、导纳递推、
+ *  jerk 限幅和软限位。被测对象就是 PV 速度通道：
+ *      输入 0x60FF 速度指令 -> 输出 0x6064 位置、0x6078 电流
+ *
+ *  每个频点：先静置 SWEEP_REST_MS，再采 SWEEP_CAP_MS。采样窗里 500 Hz
+ *  每拍发 A*sin(2*pi*f*j*T)，同一拍把位置、电流与 sin/cos 相乘累加，
+ *  窗末结算基波幅值、相位（相对速度正弦，+ = 超前）、窗内直流和电流
+ *  三次谐波（摩擦是方波，三次谐波/基波约 1/3；惯性主导时接近 0）。
+ *
+ *  时间轴（拍号 @500 Hz，从 RUN 起）：
+ *      [0, SWEEP_WAIT_N)      等待，速度 0，顺便取电流基线
+ *      之后每 (REST_N+CAP_N) 拍一个频点：前 REST_N 拍速度 0，后 CAP_N 拍正弦
+ *      idx >= SWEEP_NF        跑完，速度 0，等主循环收尾（Task 看到 fin==NF 停）
+ *
+ *  相位基准：用发出去的 sin(2*pi*f*j*T) 本身，不用 uwTick；位置取的是
+ *  该拍 TPDO 缓存的最新帧，TPDO 帧与 500 Hz 拍不同步这件事本身也计入相位。
+ * ===================================================================== */
+#if (APP_JOINT_SWEEP != 0u)
+
+static const float s_sw_f[SWEEP_NF] = SWEEP_FREQ_LIST;
+static const float s_sw_a[SWEEP_NF] = SWEEP_VEL_LIST;
+
+static uint32_t s_sw_t      = 0u;    /* RUN 之后过了几拍 @500 Hz */
+static uint8_t  s_sw_fin    = 0u;    /* 已采完的频点数 0..SWEEP_NF */
+static uint8_t  s_sw_fault  = 0u;    /* 0 无 / 1 位置越限 / 2 电流越限 */
+static int32_t  s_sw_pkpos  = 0;     /* |pos - pos_ref| 峰值 [counts] */
+static int16_t  s_sw_pkcur  = 0;     /* |cur - 电流基线| 峰值 [permil] */
+static int32_t  s_sw_b0sum  = 0;     /* 等待段电流累加，算基线 */
+static uint16_t s_sw_b0n    = 0u;
+static float    s_sw_cur0   = 0.0f;  /* 电流基线 [permil] = 等待段平均 */
+static uint32_t s_sw_live_t = 0u;    /* 进度打印计时 */
+
+/* 一个采样窗的正交和：j==0 清 0，j==SWEEP_CAP_N-1 结算 */
+static float s_sw_ps, s_sw_pc;       /* 位置: sum(p*sin), sum(p*cos) */
+static float s_sw_is, s_sw_ic;       /* 电流: sum(i*sin), sum(i*cos) */
+static float s_sw_i3s, s_sw_i3c;     /* 电流三次谐波: sum(i*sin3), sum(i*cos3) */
+static float s_sw_p0, s_sw_i0;       /* sum(p), sum(i) -> 窗内直流均值 */
+
+/* 每频点结算结果，停机打表 */
+static float s_sw_pa[SWEEP_NF];      /* 位置基波幅值 [counts] */
+static float s_sw_pp[SWEEP_NF];      /* 位置相位 [deg]，相对速度正弦，+ = 超前 */
+static float s_sw_pm[SWEEP_NF];      /* 位置直流 [counts] */
+static float s_sw_ca[SWEEP_NF];      /* 电流基波幅值 [permil] */
+static float s_sw_cp[SWEEP_NF];      /* 电流相位 [deg]，相对速度正弦 */
+static float s_sw_c3[SWEEP_NF];      /* 电流三次谐波幅值 [permil] */
+static float s_sw_cm[SWEEP_NF];      /* 电流直流 [permil] */
+static int32_t s_sw_plim[SWEEP_NF];  /* 每点位置限值 [counts] = 2*theta + 5 deg = A/(pi*f) + margin */
+static int16_t s_sw_cpk[SWEEP_NF];   /* 每点 |cur - 基线| 峰值 [permil] */
+
+/* 原始反馈波形（PC 端画图用）：采样窗里每 SWEEP_RAW_DIV 拍存 1 点（250 Hz），
+ * 4 s 窗 1000 点；6 KB RAM。j 不存，索引 i 对应拍号 j = i*SWEEP_RAW_DIV。
+ * 每完成一点，Task 在下一频点的静置段里整段吐成 RAWCSV 行；中途越限停机则
+ * Stop 里把当前这半截也吐出来。 */
+static int32_t  s_sw_rp[SWEEP_RAW_N]; /* 位置偏差 [counts]，相对 pos_ref */
+static int16_t  s_sw_rc[SWEEP_RAW_N]; /* 电流 [permil] */
+static uint16_t s_sw_rn = 0u;         /* 当前窗已存点数 */
+static uint8_t  s_sw_ri = 0xFFu;      /* 当前（或最近）窗的频点号 */
+static uint8_t  s_sw_rdone = 0u;      /* 已 dump 的频点数 */
+
+/* 越限现场（只在第一次越限时记）和进度打印用的当前点 */
+static uint8_t  s_sw_ovr    = 0u;    /* 电流连续越限拍数 */
+static uint8_t  s_sw_fi     = 0xFFu; /* 越限发生频点号，0xFF = 等待/静置段 */
+static uint16_t s_sw_fj     = 0u;    /* 越限发生在该点第几拍 */
+static int32_t  s_sw_fd     = 0;     /* 越限那拍的位置偏差 [counts] */
+static int16_t  s_sw_fc     = 0;     /* 越限那拍的电流偏差 [permil] */
+static int32_t  s_sw_flim   = 0;     /* 越限那拍的位置限值 [counts] */
+static uint8_t  s_sw_lp     = 0xFFu; /* 当前频点号，0xFF = 非采样窗 */
+static uint16_t s_sw_lj     = 0u;    /* 当前点内拍号 */
+
+static void Adm_SweepReset(void)
+{
+    uint8_t i;
+
+    s_sw_t      = 0u;
+    s_sw_fin    = 0u;
+    s_sw_fault  = 0u;
+    s_sw_pkpos  = 0;
+    s_sw_pkcur  = 0;
+    s_sw_b0sum  = 0;
+    s_sw_b0n    = 0u;
+    s_sw_cur0   = 0.0f;
+    s_sw_live_t = 0u;
+    s_sw_ps = s_sw_pc = s_sw_is = s_sw_ic = 0.0f;
+    s_sw_i3s = s_sw_i3c = s_sw_p0 = s_sw_i0 = 0.0f;
+    s_sw_ovr    = 0u;
+    s_sw_fi     = 0xFFu;
+    s_sw_fj     = 0u;
+    s_sw_fd     = 0;
+    s_sw_fc     = 0;
+    s_sw_flim   = 0;
+    s_sw_lp     = 0xFFu;
+    s_sw_lj     = 0u;
+    s_sw_rn     = 0u;
+    s_sw_ri     = 0xFFu;
+    s_sw_rdone  = 0u;
+
+    for (i = 0u; i < SWEEP_NF; i++)
+    {
+        /* 单边摆幅 2*theta = A/(pi*f)（theta = A/(2*pi*f)），再加 5 deg 余量。
+         * 1 Hz：27815 + 7282 = 35097 counts（24.1 deg）。12-19 第二版这里多乘了
+         * 一个 2（写成 2*A/(pi*f)），限值翻倍成 43 deg，已修正。 */
+        s_sw_plim[i] = (int32_t)(s_sw_a[i] / (3.14159265f * s_sw_f[i])
+                                 + (float)SWEEP_POS_MARGIN);
+        s_sw_cpk[i]  = 0;
+    }
+}
+
+/* 500 Hz 一拍：按时间表发正弦速度，同拍做正交解调。
+ * 不碰 SDO、不 printf；数学函数只有 sinf/cosf（重力补偿同一个量级）。 */
+static void Adm_SweepBeat(void)
+{
+    uint32_t t, g, idx, r;
+    uint16_t j;
+    int32_t  pos, d, lim;
+    int16_t  cur;
+
+    s_adm_beat++;
+
+    pos = s_adm_pos_fdb;
+    cur = Dev_Joint_TpdoGetCur();
+
+    t = s_sw_t;
+    s_sw_t++;
+
+    /* ---- 先定位：g / r / idx 与这一拍的位置限值 ----
+     * 等待 / 静置 / 跑完段期望位置 = 起点，只留 SWEEP_POS_MARGIN；
+     * 采样窗里位置按 theta*(1-cos) 单边摆到 2*theta，用该点预算的 s_sw_plim[idx]。 */
+    lim = (int32_t)SWEEP_POS_MARGIN;
+    g = 0u; r = 0u; idx = 0xFFFFu;
+    s_sw_lp = 0xFFu;
+    s_sw_lj = 0u;
+    if (t >= SWEEP_WAIT_N)
+    {
+        g   = t - SWEEP_WAIT_N;
+        r   = g % (uint32_t)(SWEEP_REST_N + SWEEP_CAP_N);
+        idx = g / (uint32_t)(SWEEP_REST_N + SWEEP_CAP_N);
+        if (idx < SWEEP_NF)
+        {
+            s_sw_lp = (uint8_t)idx;
+            if (r >= SWEEP_REST_N)
+            {
+                lim     = s_sw_plim[idx];
+                s_sw_lj = (uint16_t)(r - SWEEP_REST_N);
+            }
+        }
+    }
+
+    /* ---- 安全线：每拍都查（含静置段）---- */
+    d = pos - s_adm_pos_ref;
+    if (d < 0) d = -d;
+    if (d > s_sw_pkpos) s_sw_pkpos = d;
+    if (d > lim)
+    {
+        if (s_sw_fault == 0u)
+        {
+            s_sw_fault = 1u;
+            s_sw_fi    = s_sw_lp;
+            s_sw_fj    = s_sw_lj;
+            s_sw_fd    = d;
+            s_sw_fc    = 0;
+            s_sw_flim  = lim;
+        }
+    }
+    {
+        float df = (float)cur - s_sw_cur0;
+        if (df < 0.0f) df = -df;
+        if (df > (float)s_sw_pkcur) s_sw_pkcur = (int16_t)df;
+        if (df > (float)SWEEP_CUR_MAX)
+        {
+            /* 连续 SWEEP_CUR_HOLD 拍都超才算：单拍/几拍的起动脉冲放过，仍记入 s_sw_pkcur */
+            if (s_sw_ovr < 255u) s_sw_ovr++;
+            if ((s_sw_ovr >= (uint8_t)SWEEP_CUR_HOLD) && (s_sw_fault == 0u))
+            {
+                s_sw_fault = 2u;
+                s_sw_fi    = s_sw_lp;
+                s_sw_fj    = s_sw_lj;
+                s_sw_fd    = d;
+                s_sw_fc    = (int16_t)df;
+                s_sw_flim  = lim;
+            }
+        }
+        else
+        {
+            s_sw_ovr = 0u;
+        }
+    }
+
+    /* ---- 等待段：速度 0，采电流基线 ---- */
+    if (t < SWEEP_WAIT_N)
+    {
+        s_sw_b0sum += (int32_t)cur;
+        s_sw_b0n++;
+        s_sw_cur0 = (float)s_sw_b0sum / (float)s_sw_b0n;
+        s_pvfc_vel = 0.0f;
+        s_pvfc_seq++;
+        return;
+    }
+
+    /* ---- 全部频点跑完 ---- */
+    if (idx >= SWEEP_NF)
+    {
+        s_pvfc_vel = 0.0f;
+        s_pvfc_seq++;
+        return;
+    }
+
+    /* ---- 频点前静置 ---- */
+    if (r < SWEEP_REST_N)
+    {
+        s_pvfc_vel = 0.0f;
+        s_pvfc_seq++;
+        return;
+    }
+
+    /* ---- 采样窗：发正弦 + 累加正交和 ---- */
+    j = (uint16_t)(r - SWEEP_REST_N);          /* 0 .. SWEEP_CAP_N-1 */
+    {
+        float f  = s_sw_f[idx];
+        float a  = s_sw_a[idx];
+        float th = 6.283185307f * f * ((float)j * ADM_DT);
+        float sn = sinf(th);
+        float cs = cosf(th);
+        float s3 = sn * (3.0f - 4.0f * sn * sn);
+        float c3 = cs * (4.0f * cs * cs - 3.0f);
+        float pf = (float)(pos - s_adm_pos_ref);
+        float cf = (float)cur;
+
+        if (j == 0u)
+        {
+            s_sw_ps  = 0.0f;   s_sw_pc  = 0.0f;
+            s_sw_is  = 0.0f;   s_sw_ic  = 0.0f;
+            s_sw_i3s = 0.0f;   s_sw_i3c = 0.0f;
+            s_sw_p0  = 0.0f;   s_sw_i0  = 0.0f;
+            s_sw_rn  = 0u;
+            s_sw_ri  = (uint8_t)idx;
+        }
+
+        /* 原始波形：每 SWEEP_RAW_DIV 拍存 1 点 */
+        if (((j % (uint16_t)SWEEP_RAW_DIV) == 0u) && (s_sw_rn < (uint16_t)SWEEP_RAW_N))
+        {
+            s_sw_rp[s_sw_rn] = pos - s_adm_pos_ref;
+            s_sw_rc[s_sw_rn] = cur;
+            s_sw_rn++;
+        }
+
+        s_sw_ps  += pf * sn;
+        s_sw_pc  += pf * cs;
+        s_sw_is  += cf * sn;
+        s_sw_ic  += cf * cs;
+        s_sw_i3s += cf * s3;
+        s_sw_i3c += cf * c3;
+        s_sw_p0  += pf;
+        s_sw_i0  += cf;
+        {
+            float df = cf - s_sw_cur0;
+            if (df < 0.0f) df = -df;
+            if (df > (float)s_sw_cpk[idx]) s_sw_cpk[idx] = (int16_t)df;
+        }
+
+        s_pvfc_vel = a * sn;
+        if (s_pvfc_vel >  s_pvfc_vel_pk) s_pvfc_vel_pk =  s_pvfc_vel;
+        if (s_pvfc_vel < -s_pvfc_vel_pk) s_pvfc_vel_pk = -s_pvfc_vel;
+        s_pvfc_seq++;
+
+        if (j == (uint16_t)(SWEEP_CAP_N - 1u))
+        {
+            float k = 2.0f / (float)SWEEP_CAP_N;
+            float x, y;
+
+            x = k * s_sw_ps;   y = k * s_sw_pc;
+            s_sw_pa[idx] = sqrtf(x * x + y * y);
+            s_sw_pp[idx] = atan2f(y, x) * 57.2957795f;
+            s_sw_pm[idx] = s_sw_p0 / (float)SWEEP_CAP_N;
+
+            x = k * s_sw_is;   y = k * s_sw_ic;
+            s_sw_ca[idx] = sqrtf(x * x + y * y);
+            s_sw_cp[idx] = atan2f(y, x) * 57.2957795f;
+            s_sw_cm[idx] = s_sw_i0 / (float)SWEEP_CAP_N;
+
+            x = k * s_sw_i3s;  y = k * s_sw_i3c;
+            s_sw_c3[idx] = sqrtf(x * x + y * y);
+
+            s_sw_fin = (uint8_t)(idx + 1u);
+        }
+    }
+}
+
+/* 把某频点的原始反馈波形吐成 CSV 行（PC 端 plot_sweep.py 解析）：
+ *   RAWBEGIN,<idx>,<f_Hz>,<v_pk>,<n>,<div>
+ *   RAWCSV,<j>,<pos-pos_ref>,<cur>     j = 采样窗拍号（每 div 拍一行）
+ *   RAWEND
+ * 1000 行约 15 KB，115200 下约 1.4 s，靠下一频点 REST 2.5 s 静置段兜住。 */
+static void Adm_SweepRawDumpIdx(uint8_t idx, uint16_t n)
+{
+    uint16_t i;
+
+    printf("RAWBEGIN,%u,%.3f,%.0f,%u,%u\r\n",
+           (unsigned)idx, (double)s_sw_f[idx], (double)s_sw_a[idx],
+           (unsigned)n, (unsigned)SWEEP_RAW_DIV);
+    for (i = 0u; i < n; i++)
+    {
+        printf("RAWCSV,%u,%ld,%d\r\n",
+               (unsigned)(i * (uint16_t)SWEEP_RAW_DIV),
+               (long)s_sw_rp[i], (int)s_sw_rc[i]);
+    }
+    printf("RAWEND\r\n");
+}
+
+/* 停机时补吐还没 dump 的最后一段：通常是越限/按键停下的当前点（只有前半截）。 */
+static void Adm_SweepRawDumpTail(void)
+{
+    if ((s_sw_rn > 0u) && (s_sw_ri < SWEEP_NF) && (s_sw_ri >= s_sw_rdone))
+    {
+        Adm_SweepRawDumpIdx(s_sw_ri, s_sw_rn);
+        s_sw_rdone = (uint8_t)(s_sw_ri + 1u);
+    }
+}
+
+/* 停机回放的扫频表：按已采完的点数打（中途 KEY0 停也有部分表）。 */
+static void Adm_SweepReport(void)
+{
+    uint8_t i;
+
+    if (s_sw_fin == 0u)
+    {
+        printf("[SWEEP] 一个频点都没采完，没有表\r\n");
+        return;
+    }
+
+    printf("\r\n[SWEEP] ---- 扫频结果 %u/%u 点：0x60FF 正弦速度 -> 0x6064 位置 / 0x6078 电流 ----\r\n",
+           (unsigned)s_sw_fin, (unsigned)SWEEP_NF);
+    printf("[SWEEP] phi = 位置相对速度正弦的相位 [deg]，+ = 超前；纯积分 = -90\r\n");
+    printf("[SWEEP] pred = -90 - 360*f*0.0156（15.6 ms 纯延迟参考线，折到 +-180）\r\n");
+    printf("[SWEEP]    f[Hz]  v_pk[cts/s]  A_pos[cts]  w*Apos/Av  phi[deg]  pred[deg] |  A_cur[permil]  phi_I[deg]  I3/I1[%%]\r\n");
+
+    for (i = 0u; i < s_sw_fin; i++)
+    {
+        float f, w, pred, g, r3;
+
+        f    = s_sw_f[i];
+        w    = 6.283185307f * f;
+        pred = -90.0f - 360.0f * f * 0.0156f;
+        while (pred < -180.0f) pred += 360.0f;
+        while (pred >  180.0f) pred -= 360.0f;
+        g    = (s_sw_a[i] > 0.5f) ? (s_sw_pa[i] * w / s_sw_a[i]) : 0.0f;
+        r3   = (s_sw_ca[i] > 0.5f) ? (100.0f * s_sw_c3[i] / s_sw_ca[i]) : 0.0f;
+
+        printf("[SWEEP] %8.1f %12.0f %12.1f %10.3f %9.1f %10.1f | %10.1f %11.1f %10.1f\r\n",
+               (double)f, (double)s_sw_a[i], (double)s_sw_pa[i], (double)g,
+               (double)s_sw_pp[i], (double)pred,
+               (double)s_sw_ca[i], (double)s_sw_cp[i], (double)r3);
+    }
+
+    printf("[SWEEP] 窗内直流（位置 = 位移幅 A/(2*pi*f)：正弦积分必然的单边偏置，不是 0；\r\n");
+    printf("[SWEEP]           电流 = 保持重力/摩擦的静态分量；cur_pk = 该点 |cur-基线| 峰值）：\r\n");
+    for (i = 0u; i < s_sw_fin; i++)
+    {
+        printf("[SWEEP] %8.1f Hz   pos %+10.1f counts   cur %+9.1f permil   cur_pk %6d permil\r\n",
+               (double)s_sw_f[i], (double)s_sw_pm[i], (double)s_sw_cm[i], (int)s_sw_cpk[i]);
+    }
+
+    printf("[SWEEP] 全程 |pos-pos_ref| 峰 %ld counts (%.2f deg)；|cur-基线| 峰 %d permil；基线 %+.1f permil\r\n",
+           (long)s_sw_pkpos, (double)COUNT_TO_DEG(s_sw_pkpos),
+           (int)s_sw_pkcur, (double)s_sw_cur0);
+}
+
+/* 主循环（RUN 阶段每圈调）：故障 / 越限 / 跑完 -> 停（Stop 里打表）。 */
+static void Adm_SweepTask(void)
+{
+    /* ---- 驱动器故障位（状态字来自 TPDO）---- */
+    if ((s_adm_sw != 0xFFFFu) && ((s_adm_sw & SW_STATE_FAULT) != 0u))
+    {
+        s_adm_stop_rsn = ADM_STOP_DRV_FAULT;
+        App_Joint_Adm_Stop();
+        return;
+    }
+
+    /* ---- 位置反馈断流 ---- */
+    if ((uint32_t)(uwTick - s_adm_pos_t) > ADM_POS_AGE_STOP)
+    {
+        s_adm_stop_rsn = ADM_STOP_FDB_LOST;
+        App_Joint_Adm_Stop();
+        return;
+    }
+
+    /* ---- ISR 置的越限 ---- */
+    if (s_sw_fault != 0u)
+    {
+        if (s_sw_fi < SWEEP_NF)
+            printf("[SWEEP] 越限停机：点 %u (%.1f Hz) 第 %u 拍 —— ",
+                   (unsigned)s_sw_fi, (double)s_sw_f[s_sw_fi], (unsigned)s_sw_fj);
+        else
+            printf("[SWEEP] 越限停机：等待/静置段 —— ");
+
+        if (s_sw_fault == 1u)
+            printf("位置 |%ld| > 限 %ld counts（全程峰 %ld = %.2f deg）\r\n",
+                   (long)s_sw_fd, (long)s_sw_flim,
+                   (long)s_sw_pkpos, (double)COUNT_TO_DEG(s_sw_pkpos));
+        else
+            printf("电流 |%d - 基线| > 限 %d permil 连续 %u 拍（全程峰 %d，基线 %+.1f）\r\n",
+                   (int)s_sw_fc, (int)SWEEP_CUR_MAX, (unsigned)SWEEP_CUR_HOLD,
+                   (int)s_sw_pkcur, (double)s_sw_cur0);
+        s_adm_stop_rsn = ADM_STOP_SWEEP;
+        App_Joint_Adm_Stop();
+        return;
+    }
+
+    /* ---- 已完成频点的原始波形：趁下一频点静置段（REST 2.5 s）整段吐完 ---- */
+    if ((s_sw_fin > s_sw_rdone) && (s_sw_rn > 0u) && (s_sw_ri < s_sw_fin))
+    {
+        Adm_SweepRawDumpIdx(s_sw_ri, s_sw_rn);
+        s_sw_rdone = (uint8_t)(s_sw_ri + 1u);
+    }
+
+    /* ---- 全部频点跑完：停，Stop 里打表 ---- */
+    if (s_sw_fin >= SWEEP_NF)
+    {
+        s_adm_stop_rsn = ADM_STOP_DONE;
+        App_Joint_Adm_Stop();
+        return;
+    }
+
+    /* ---- 每秒一行进度 ---- */
+    if (s_sw_live_t == 0u) s_sw_live_t = uwTick;
+    if ((uint32_t)(uwTick - s_sw_live_t) >= 1000u)
+    {
+        s_sw_live_t = uwTick;
+        printf("[SWEEP] %5.1fs  %2u/%u 点  ",
+               (double)((float)(uwTick - s_adm_run_t0) / 1000.0f),
+               (unsigned)s_sw_fin, (unsigned)SWEEP_NF);
+        if (s_sw_lp < SWEEP_NF)
+            printf("f=%4.1f Hz j=%4u  ", (double)s_sw_f[s_sw_lp], (unsigned)s_sw_lj);
+        else
+            printf("等待/静置       ");
+        printf("vel %+8ld cts/s  pos %+8ld  cur %+5d permil\r\n",
+               (long)(int32_t)s_pvfc_vel,
+               (long)(s_adm_pos_fdb - s_adm_pos_ref),
+               (int)Dev_Joint_TpdoGetCur());
+    }
+}
+
+#endif   /* APP_JOINT_SWEEP != 0 */
+
 /* ---------------------------------------------------------------------
  *  TIM3 中断入口（1 kHz，经 ADM_SUB 分频后递推）
  *  递推 + 发 RPDO。PP 换点仍由主循环负责。
@@ -1518,7 +1967,11 @@ static void App_Joint_Adm_Isr(void)
 #if (APP_JOINT_LAT != 0u)
     Adm_Lat_Tick(1u);       /* 发帧拍：这一拍里改 s_pvfc_vel，紧跟着发出去 */
 #else
+#if (APP_JOINT_SWEEP != 0u)
+    Adm_SweepBeat();
+#else
     Adm_Solve100();
+#endif
 #endif
 
 #if (APP_JOINT_PVFC != 0u)
@@ -1562,6 +2015,10 @@ static void App_Joint_Adm_Step(void)
         Dev_Joint_SetPosFreeze(1u);      /* 独占 SDO：挡住 app_nj70 的周期性位置读 */
 #if (APP_JOINT_LAT != 0u)
         printf("\r\n[ADM] ===== 延迟测试启动（PV 速度模式 · 0x60FF 阶跃）=====\r\n");
+#elif (APP_JOINT_SWEEP != 0u)
+        printf("\r\n[SWEEP] ===== 扫频测试启动（PV 速度通道：0x60FF 正弦 -> 0x6064 / 0x6078）=====\r\n");
+        printf("[SWEEP] 速度指令直接进 0x60FF，不走 Kp / 导纳 / jerk；位置限值 = 每点 2*位移幅+5 deg，电流限值 %d permil\r\n",
+               (int)SWEEP_CUR_MAX);
 #else
 #if (APP_JOINT_PVFC != 0u)
         printf("\r\n[ADM] ===== 力控模式启动（PV 速度流 · %u Hz 递推）=====\r\n",
@@ -1710,6 +2167,8 @@ static void App_Joint_Adm_Step(void)
          * 说明没撞电流限制。力控的速度指令远小于 10 deg/s，3e6 基本等于阶跃。 */
 #if (APP_JOINT_LAT != 0u)
         if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, (uint32_t)LAT_PROF_ACC, 4u))
+#elif (APP_JOINT_SWEEP != 0u)
+        if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, (uint32_t)SWEEP_PROF_ACC, 4u))
 #else
         if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, 3000000u, 4u))
 #endif
@@ -1717,6 +2176,8 @@ static void App_Joint_Adm_Step(void)
                    (unsigned long)Dev_Joint_SdoAbortCode());
 #if (APP_JOINT_LAT != 0u)
         if (!Adm_Wr(OD_PROFILE_DECEL, 0u, (uint32_t)LAT_PROF_ACC, 4u))
+#elif (APP_JOINT_SWEEP != 0u)
+        if (!Adm_Wr(OD_PROFILE_DECEL, 0u, (uint32_t)SWEEP_PROF_ACC, 4u))
 #else
         if (!Adm_Wr(OD_PROFILE_DECEL, 0u, 3000000u, 4u))
 #endif
@@ -2021,10 +2482,20 @@ static void App_Joint_Adm_Step(void)
                (double)LAT_PROF_ACC, (double)LAT_VEL,
                (double)(LAT_VEL / (float)LAT_PROF_ACC * 1000.0f));
 #endif
+
+#if (APP_JOINT_SWEEP != 0u)
+        Adm_SweepReset();
+#endif
         s_adm_run  = 1u;
         s_adm_step = ADM_STEP_RUN;
 #if (APP_JOINT_LAT != 0u)
         printf("[LAT] 已启动：静置 %u ms 后开始，KEY0 随时停\r\n", (unsigned)LAT_SETTLE_MS);
+#elif (APP_JOINT_SWEEP != 0u)
+        printf("[SWEEP] 已启动：静置 %u ms，然后 %u 个频点 x (停 %u ms + 采 %u ms)；跑完自动停，KEY0 随时停\r\n",
+               (unsigned)SWEEP_WAIT_MS, (unsigned)SWEEP_NF,
+               (unsigned)SWEEP_REST_MS, (unsigned)SWEEP_CAP_MS);
+        if (Dev_Joint_TpdoCurCount() == 0u)
+            printf("[SWEEP] !! 0x6078 电流帧一帧没收到，电流那几列会全是 0\r\n");
 #else
         /* 当前生效的重力矩模型：跑之前先核这一行，换负载忘了改宏会立刻看出来 */
         printf("[ADM] 重力模型 %s：R=%.3f N.m  零点 %.2f deg（deg_mech %+.2f）\r\n",
@@ -2246,6 +2717,8 @@ void App_Joint_Adm_Stop(void)
                (double)FC_NO_CT_TAU);
         printf("  力控在自由空间里只会一直往前爬，说明挡块不在 41 deg 行程内\r\n");
         break;
+    case ADM_STOP_SWEEP: printf("扫频越限（位置或电流超安全线）\r\n");  break;
+    case ADM_STOP_DONE:  printf("扫频跑完\r\n");                        break;
     default:            printf("未知\r\n");                          break;
     }
 
@@ -2254,6 +2727,15 @@ void App_Joint_Adm_Stop(void)
 #if (APP_JOINT_LAT != 0u)
         printf("[ADM] 延迟测试：RPDO 速度帧 成功 %lu 次 / 失败 %lu 次（没进递推）\r\n",
                (unsigned long)s_pvfc_txok, (unsigned long)s_pvfc_txbad);
+#elif (APP_JOINT_SWEEP != 0u)
+        printf("[SWEEP] 递推 %lu 拍(%u Hz) / RPDO 速度帧 成功 %lu 次 / 失败 %lu 次\r\n",
+               (unsigned long)s_adm_beat, (unsigned)(ADM_ISR_HZ / ADM_SUB),
+               (unsigned long)s_pvfc_txok, (unsigned long)s_pvfc_txbad);
+        printf("[SWEEP] 速度指令峰值 %ld counts/s (%.2f deg/s)，上限 %.0f\r\n",
+               (long)(int32_t)s_pvfc_vel_pk,
+               (double)COUNT_TO_DEG((int32_t)s_pvfc_vel_pk), (double)PVFC_VEL_MAX);
+        Adm_SweepReport();
+        Adm_SweepRawDumpTail();
 #else
 #if (APP_JOINT_PVFC != 0u)
         printf("[ADM] 递推 %lu 拍(%u Hz) / RPDO 速度帧 成功 %lu 次 / 失败 %lu 次\r\n",
@@ -2358,6 +2840,13 @@ void App_Joint_Adm_Task(void)
      * 这里提到节流之前：主循环一圈 1~2 ms，位置基本跟得上 TPDO 帧率。
      * 只有一次 volatile 计数比较，不碰 SDO、不阻塞。 */
     Adm_PollTpdo();
+
+#if (APP_JOINT_SWEEP != 0u)
+    /* ---- 2c. 扫频：RUN 里 ISR 按表发正弦并解调，这里只管越限 / 跑完 / 进度。
+     * 力控那套看门狗（扭矩 / 跟随误差 / 找挡块）在扫频里不成立，下面整段不走。 */
+    Adm_SweepTask();
+    return;
+#endif
 
 #if (APP_JOINT_PVFC != 0u)
     /* ---- 2c. PV：RPDO 已经移到 TIM3 中断里发（见 App_Joint_Adm_Isr），
@@ -2556,6 +3045,9 @@ void App_Joint_Adm_Task(void)
  * 否则自检那 2 s 会一边"钉死目标"一边往积分器里灌力指令。 */
 void App_Joint_Adm_Key1(void)
 {
+#if (APP_JOINT_SWEEP != 0u)
+    printf("[SWEEP] 扫频模式：只有 KEY0（启停）有效，KEY1 不切 F_cmd\r\n");
+#else
     if (s_adm_step != ADM_STEP_RUN || s_adm_hold != 0u)
     {
         printf("[FC] 还在启动或静态自检，等\"静态保持自检通过\"那行出来再按\r\n");
@@ -2579,6 +3071,7 @@ void App_Joint_Adm_Key1(void)
     printf("[FC] F_cmd = %.1f N.m（档 %u/%u），下一拍生效\r\n",
            (double)s_fc_tau_cmd,
            (unsigned)(s_fc_gear + 1u), (unsigned)FC_CMD_NUM);
+#endif
 }
 
 /* =====================================================================

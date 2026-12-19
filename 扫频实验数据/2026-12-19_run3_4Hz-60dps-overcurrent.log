@@ -1,0 +1,69 @@
+[NJ70] 首帧等待 2 ms -> 就绪（tau = +0.0800 N.m）
+
+[SWEEP] ===== 扫频测试启动（PV 速度通道：0x60FF 正弦 -> 0x6064 / 0x6078）=====
+[SWEEP] 速度指令直接进 0x60FF，不走 Kp / 导纳 / jerk；位置限值 = 每点 2*位移幅+5 deg，电流限值 700 permil
+[ADM] 传感器就绪 tau = -0.0213 N.m
+[ADM] 初始状态字 0x0231
+[ADM] 0x6502 支持模式 = 0x000003ED : PP PV IP CSP CSV CST
+[ADM] 原运行模式 0x6060 = 3（仅记录）
+[ADM] 模式确认 3 (PV 速度模式)
+[ADM] 0x6081 轮廓速度 = 45000 counts/s
+[ADM] 0x6083 轮廓加速度 = 30000000 counts/s^2（PV 速度指令爬升率）
+[ADM] 0x6084 轮廓减速度 = 30000000 counts/s^2
+[ADM] 0x6072 最大力矩 = 1000 permil（上限 1000）
+[ADM] TPDO1 原状 COB=0x00000181 类型=255 项数=3 [0x60410010, 0x60640020, 0x60780010]
+[ADM] 0x1800 原状：sub3(抑制) = 0 (= 0 ms)，sub5(定时) = 2 ms
+[ADM] 0x1800 新值：sub3 = 0 (OK)，sub5 = 2 ms (OK)
+[RPDO] 原状 COB=0x00000201 类型=255 项数=3 [0x60400010, 0x60FF0020, 0x60600008]
+[RPDO] 传输类型 = 255（异步，收到就生效）
+[RPDO] 已就绪 COB=0x201，7 字节 [控制字|目标速度|模式]
+[ADM] 失能态位置 213351 counts (146.50 deg)，预置 0x60FF=0
+[ADM] 已使能 0x1637
+[ADM] 使能后位置 213352 counts (146.50 deg)，与失能态相差 +1 counts
+[ADM] 锚点 pos_ref = 213352 counts (146.50 deg)，tau_grav = -0.0268 N.m
+[SWEEP] 已启动：静置 1000 ms，然后 10 个频点 x (停 600 ms + 采 4000 ms)；跑完自动停，KEY0 随时停
+[SWEEP]   1.0s   0/10 点  f= 1.0 Hz j=   0  vel       +0 cts/s  pos       +1  cur   -27 permil
+[SWEEP]   2.0s   0/10 点  f= 1.0 Hz j= 205  vel   +45890 cts/s  pos   +25704  cur  +243 permil
+[SWEEP]   3.0s   0/10 点  f= 1.0 Hz j= 705  vel   +45890 cts/s  pos   +25706  cur  +205 permil
+[SWEEP]   4.0s   0/10 点  f= 1.0 Hz j=1205  vel   +45890 cts/s  pos   +25610  cur  +120 permil
+[SWEEP]   5.0s   0/10 点  f= 1.0 Hz j=1705  vel   +45890 cts/s  pos   +25707  cur  +117 permil
+[SWEEP]   6.0s   1/10 点  f= 2.0 Hz j=   0  vel       +0 cts/s  pos       -6  cur   +49 permil
+[SWEEP]   7.0s   1/10 点  f= 2.0 Hz j= 405  vel   -61399 cts/s  pos   +12259  cur  -140 permil
+[SWEEP]   8.0s   1/10 点  f= 2.0 Hz j= 905  vel   -61399 cts/s  pos   +12253  cur  -164 permil
+[SWEEP]   9.0s   1/10 点  f= 2.0 Hz j=1405  vel   -61399 cts/s  pos   +12253  cur  -176 permil
+[SWEEP]  10.0s   1/10 点  f= 2.0 Hz j=1905  vel   -61399 cts/s  pos   +12255  cur  -104 permil
+[SWEEP]  11.0s   2/10 点  f= 4.0 Hz j= 105  vel   -71333 cts/s  pos    +1854  cur  +334 permil
+[SWEEP] 越限停机：点 2 (4.0 Hz) 第 578 拍 —— 电流 |862 - 基线| > 限 700 permil 连续 10 拍（全程峰 873，基线 +2.6）
+[ADM] 已连发 5 帧 vel=0，等 150 ms 刹住
+[ADM] 0x6041 状态字 = 0x1637
+[ADM] 0x603F 故障码 = 0x0000 (无故障)
+[ADM] 0x60FF 目标速度 = 0 counts/s（PV 不用 0x607A）
+[ADM] 0x6065 跟随误差窗口 = 52428 counts (36.0 deg)
+[ADM] 0x6077 实际力矩 = 4 ‰额定  (0 = 完全没出力)
+[ADM] 0x606C 实际速度 = 500 counts/s
+[ADM] TPDO1 累计 6102 帧
+
+[ADM] ---- 已停止，原因: 扫频越限（位置或电流超安全线）
+[SWEEP] 递推 5985 拍(500 Hz) / RPDO 速度帧 成功 5985 次 / 失败 0 次
+[SWEEP] 速度指令峰值 87382 counts/s (60.00 deg/s)，上限 125000
+
+[SWEEP] ---- 扫频结果 2/10 点：0x60FF 正弦速度 -> 0x6064 位置 / 0x6078 电流 ----
+[SWEEP] phi = 位置相对速度正弦的相位 [deg]，+ = 超前；纯积分 = -90
+[SWEEP] pred = -90 - 360*f*0.0156（15.6 ms 纯延迟参考线，折到 +-180）
+[SWEEP]    f[Hz]  v_pk[cts/s]  A_pos[cts]  w*Apos/Av  phi[deg]  pred[deg] |  A_cur[permil]  phi_I[deg]  I3/I1[%]
+[SWEEP]      1.0        87382      13982.7      1.005     -91.1      -95.6 |      193.2         4.8       15.0
+[SWEEP]      2.0        87382       7056.0      1.015     -93.2     -101.2 |      201.2        17.1       16.1
+[SWEEP] 窗内直流（位置 = 位移幅 A/(2*pi*f)：正弦积分必然的单边偏置，不是 0；
+[SWEEP]           电流 = 保持重力/摩擦的静态分量；cur_pk = 该点 |cur-基线| 峰值）：
+[SWEEP]      1.0 Hz   pos   +13908.7 counts   cur      +1.8 permil   cur_pk    364 permil
+[SWEEP]      2.0 Hz   pos    +6950.3 counts   cur      +0.8 permil   cur_pk    377 permil
+[SWEEP] 全程 |pos-pos_ref| 峰 27906 counts (19.16 deg)；|cur-基线| 峰 899 permil；基线 +2.6 permil
+[NJ70] 通信检查 总帧 15044 / 有效 15044 / 坏帧 0
+[NJ70]   校验错 0   DMA 绕圈 0
+[NJ70]   单帧读数峰值 |tau| = 8.080 N.m（传感器量程 ±25，不做值域/跳变限幅）
+[NJ70]   NaN/Inf 0 帧（跳过不进环；峰值里的 1e6 就是它）
+[NJ70]   主动上传 1000 Hz：环形溢出 0 次，帧头重同步滑过 0 字节
+[NJ70]   判读：总帧数应 ≈ 1000×秒数；同步滑过只该在开机出现几十字节
+[NJ70] 滤波前力 15Hz 高通 std = 0.1393 N.m（样本 15044，覆盖 15~500 Hz）
+[NJ70]   论文同项 cN 7.21 / cP 0.81 N；上面 [CAP] 的 F_meas 是滤波后的，不能直接比
+[NJ70] 坏帧率 0.00%  -> RS485 干净，位置抽动不在这一环

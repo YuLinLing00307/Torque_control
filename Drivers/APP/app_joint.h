@@ -275,6 +275,79 @@
 #endif
 
 /* =====================================================================
+ *  四之四、扫频测试（APP_JOINT_SWEEP = 1）
+ *
+ *  不进力环：启动流程跑完（使能 / PV / TPDO + RPDO 通）后，把正弦速度
+ *  直接写进 s_pvfc_vel -> 0x60FF，绕过 Kp=60、导纳递推、jerk 限幅和
+ *  软限位。测的是 PV 速度通道：0x60FF -> 0x6064 / 0x6078 的幅相特性。
+ *  实现在 app_joint.c 的四之五，测完改回 0u。
+ * ===================================================================== */
+#ifndef APP_JOINT_SWEEP
+#define APP_JOINT_SWEEP     (1u)
+#endif
+
+#if (APP_JOINT_SWEEP != 0u)
+#define SWEEP_WAIT_MS       (1000u)   /* 使能进 RUN 后先停 1 s 再开始 */
+#define SWEEP_REST_MS       (2500u)   /* 每频点前停 2.5 s：消上一档余振 + 主循环趁这段把
+                                       * 上一频点的原始波形 1000 行 RAWCSV 吐完（约 1.4 s） */
+#define SWEEP_CAP_MS        (4000u)   /* 每点采 4 s */
+#define SWEEP_WAIT_N        (SWEEP_WAIT_MS / 2u)
+#define SWEEP_REST_N        (SWEEP_REST_MS / 2u)
+#define SWEEP_CAP_N         (SWEEP_CAP_MS / 2u)
+#define SWEEP_NF            (10u)
+
+/* 原始波形存储：采样窗里每 SWEEP_RAW_DIV 拍存 1 点（500 Hz -> 250 Hz），
+ * 4 s 窗 = 1000 点（int32 pos 偏差 + int16 电流 = 6 KB RAM），停机后由
+ * Task 在静置段 dump 成 RAWCSV 行，PC 端 plot_sweep.py 画图和复核。 */
+#define SWEEP_RAW_DIV       (2u)
+#define SWEEP_RAW_N         (SWEEP_CAP_N / SWEEP_RAW_DIV)
+
+/* 频点 [Hz]。必须都是 0.25 的整数倍 -> 4 s 窗口正好整数个周期，
+ * 正交解调（x 乘 sin / cos 再求和）才不会从相邻频点漏东西进来。 */
+#define SWEEP_FREQ_LIST     { 1.0f, 2.0f, 4.0f, 8.0f, 12.0f, 16.0f, 20.0f, 25.0f, 30.0f, 40.0f }
+
+/* 速度振幅峰值 [counts/s]（1 deg/s = 1456.36 counts/s），跟频点表一一对应：
+ *   1 / 2 Hz 用 60 deg/s 封顶（PVFC_VEL_MAX 125000 的 70%）；
+ *   4 Hz 从 60 降到 30 deg/s（12-19 第三次跑实测：4 Hz 60 deg/s 进窗 1.156 s 后
+ *     电流连续 10 拍 862~873 permil ≈ 26 N.m，传感器峰 8.08 N.m，远超惯性 1.32 N.m，
+ *     先降幅一半排查是不是速度环/粘滑，见导纳控制调参记录 §18）；
+ *   8 Hz 起按惯性力矩 J*alpha <= 2 N.m 收，alpha = w*v，J = 0.05 kg.m^2：
+ *       v <= 2/(J*w) = 6.37/f rad/s = 364.7/f deg/s
+ *   位移幅值 theta = v/(2*pi*f)：1 Hz 9.55 deg、4 Hz 1.19、8 Hz 0.91、
+ *   20 Hz 0.145 (211 counts)、40 Hz 0.036 (53 counts)，都远高于 1.26 counts 底噪。 */
+#define SWEEP_VEL_LIST      { 87382.0f, 87382.0f, 43691.0f, 66392.0f, 44261.0f, 33196.0f, 26557.0f, 21245.0f, 17704.0f, 13278.0f }
+
+/* 安全线，ISR 每拍查，越线置故障码、主循环停机：
+ *   位置：速度正弦积分出来是 theta*(1 - cos)，单边摆 0 -> 2*theta -> 0
+ *         （1 Hz 是 0 -> +19.1 deg -> 0，不是 +-9.55 deg）。所以每点限值 =
+ *         2*theta + 5 deg 余量 = A/(pi*f) + 5 deg，Adm_SweepReset 预算进 s_sw_plim[]：
+ *         1 Hz 24.1 deg、2 Hz 14.5、4 Hz 7.39、8 Hz 6.81、40 Hz 5.07。
+ *         等待 / 静置 / 跑完段期望位置 = 起点，只留 SWEEP_POS_MARGIN。
+ *         （第一版写死 15 deg，1 Hz 摆到 15.09 deg 就停了 —— 12-19 实测；
+ *           第二版公式多乘了 2，限值变成 2 倍，已改回 A/(pi*f)）
+ *   电流：|0x6078 - 基线| > SWEEP_CUR_MAX 且连续 SWEEP_CUR_HOLD 拍才判。
+ *         单拍不算 —— 实测 1 Hz 峰 345、2 Hz 365、4 Hz 进窗 28 ms 一个 654 permil
+ *         的单次脉冲（速度环起动/换向的力矩过冲），单拍即停会把 4 Hz 直接停掉。
+ *         连续 20 ms 超 700 permil（约 21.5 N.m，驱动 0x6072 限 1000）才算被顶住。
+ *         （12-19 第三跑：4 Hz 60 deg/s 在 j=578 处连续 10 拍 862 permil 触发，
+ *           说明 4 Hz 大幅值确实顶不住，不是脉冲。） */
+#define SWEEP_POS_MARGIN    (DEG_TO_COUNT(5.0f))
+#define SWEEP_CUR_MAX       (700)
+#define SWEEP_CUR_HOLD      (10u)
+
+/* 0x6083 / 0x6084 速度爬升率：正弦斜率峰值 A*w = 3.34e6 counts/s^2（8 Hz 起各档一样），
+ * 力控那个 3e6 会把 8 Hz 以上削顶，这里放到 3e7（延迟测试同款）。 */
+#define SWEEP_PROF_ACC      (30000000u)
+#endif
+
+#if (APP_JOINT_SWEEP != 0u) && (APP_JOINT_PVFC == 0u)
+#error "APP_JOINT_SWEEP 只在 PVFC=1 下编"
+#endif
+#if (APP_JOINT_SWEEP != 0u) && (APP_JOINT_LAT != 0u)
+#error "APP_JOINT_SWEEP 和 APP_JOINT_LAT 不能同时开"
+#endif
+
+/* =====================================================================
  *  四之三、jerk 限幅（Mae & Kikuuwe, JRM 2024, 36(2):483-493）
  *
  *  限的是位置指令的三阶导数，不是力矩也不是速度。上限随加速度走：
