@@ -1907,8 +1907,13 @@ static void Adm_SweepTask(void)
     /* ---- 已完成频点的原始波形：趁下一频点静置段（REST 2.5 s）整段吐完 ---- */
     if ((s_sw_fin > s_sw_rdone) && (s_sw_rn > 0u) && (s_sw_ri < s_sw_fin))
     {
-        Adm_SweepRawDumpIdx(s_sw_ri, s_sw_rn);
-        s_sw_rdone = (uint8_t)(s_sw_ri + 1u);
+        /* 先取本地副本再吐：printf 阻塞 ~2.5 s，期间 ISR 可能已进下一频点改掉
+         * s_sw_ri（12-19 四跑 1 Hz 吐完正好跨过 2 Hz 采样起点，ri 1->2 让
+         * rdone 多 +1，2 Hz 整块 RAW 被跳过），所以 rdone 必须在 dump 前定死。 */
+        uint8_t  di = s_sw_ri;
+        uint16_t dn = s_sw_rn;
+        s_sw_rdone = (uint8_t)(di + 1u);
+        Adm_SweepRawDumpIdx(di, dn);
     }
 
     /* ---- 全部频点跑完：停，Stop 里打表 ---- */
