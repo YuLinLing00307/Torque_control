@@ -95,7 +95,6 @@
 #define OD_RPDO1_MAP            0x1600u
 #define RPDO_MAP_CONTROLWORD    0x60400010u   /* 0x6040 控制字，16 位 */
 #define RPDO_MAP_TARGET_VEL     0x60FF0020u   /* 0x60FF 目标速度，32 位 */
-#define RPDO_MAP_TARGET_TORQUE  0x60710010u   /* 0x6071 目标力矩，16 位（PT 扫频用） */
 #define RPDO_MAP_MODES          0x60600008u   /* 0x6060 运行模式，8 位 */
 
 /* ================ 六、通信参数与监控 ================ */

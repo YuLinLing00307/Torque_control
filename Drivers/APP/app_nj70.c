@@ -44,19 +44,6 @@
  * 42 帧真实冲击被钳住，两个都删了。
  * 只留 NaN/Inf 一道：非法浮点进低通会把整条力信号染成 NaN。 */
 
-/* ---- 诊断用的 15 Hz 高通系数（2026-11-21 随采样率重算）----
- * 论文 Mae & Kikuuwe 2024 的判据是力信号的 15 Hz 高通标准差。
- * 这一路绕过低通，直接对滤波前的读数做 15 Hz 高通，只统计、不参与控制。
- *
- * 采样率 1000 Hz：
- *     一阶高通 H(s) = s*tau/(1+s*tau)，tau = 1/(2*pi*15) = 10.61 ms
- *     后向差分离散 y[n] = tau*(y[n-1] + x[n] - x[n-1]) / (tau + T)
- *     a_hp = tau/(tau+T) = 0.010610/(0.010610+0.001) = 0.9139
- *
- * 现在覆盖 15~500 Hz 全带，Nyquist 500 Hz。
- * 旧配置 100 Hz 采样时只能看 15~50 Hz，89 Hz 抖振会折成 11 Hz 假频率。 */
-#define NJ70_DIAG_HP_A      0.9139f
-
 uint8_t tx_buffer[MAX_TX_BUFFER_SIZE];
 uint8_t rx_buffer[MAX_RX_BUFFER_SIZE];
 _Bool   torque_first_flag = 0;      /* 1 = 已收到第一帧有效力矩 */
@@ -91,13 +78,6 @@ uint32_t nj70_crc_bad   = 0u;   /* CRC16 校验不过（帧头对不上的字节记在 nj70_syn
 uint32_t nj70_nan_cnt  = 0u;   /* 单帧读数 NaN/Inf：传感器吐了非法浮点 */
 float    nj70_tq_pk     = 0.0f;  /* 单帧原始读数 |tau| */
 uint32_t nj70_idle_evt  = 0u;    /* Size=0 的空 IDLE 事件，不算坏帧 */
-
-/* ---- 滤波前力信号的 15 Hz 高通统计（2026-11-20）----
- * 见 NJ70_DIAG_HP_A 处注释。累加 y^2，报表时开方得 std。 */
-static float    s_diag_hp_x1   = 0.0f;   /* 上一拍输入 */
-static float    s_diag_hp_y1   = 0.0f;   /* 上一拍输出 */
-static float    s_diag_hp_sum2 = 0.0f;   /* sum(y^2) */
-static uint32_t s_diag_hp_n    = 0u;     /* 参与统计的拍数 */
 
 /* ---- 把环形缓冲里的完整帧全部解出来 ----
  * 主动上传帧固定 8 字节：帧头 20 4E + 大端 float + CRC16。
@@ -175,22 +155,14 @@ static void NJ70_ParseRing(void)
 			torque_first_flag = 1;
 		}
 
-		/* 扣重力矩 + 15 Hz 高通。每帧都要算：
-		 * 高通系数是按 1000 Hz 推的，漏算几帧统计率就不对了。 */
+		/* 扣重力矩。torque_raw_after_comp 是 SFC 的力输入（滤波前），
+		 * torque_after_comp 是低通后的同一路，只作对照。 */
 		if (Dev_Joint_ReadPos(&pos))
 		{
 			float grav = App_Joint_GetGravityTorque(pos);
-			float y;
 
 			torque_after_comp     = torque     - grav;
 			torque_raw_after_comp = torque_raw - grav;
-
-			y = NJ70_DIAG_HP_A * (s_diag_hp_y1 + torque_raw_after_comp - s_diag_hp_x1);
-
-			s_diag_hp_x1   = torque_raw_after_comp;
-			s_diag_hp_y1   = y;
-			s_diag_hp_sum2 += y * y;
-			s_diag_hp_n++;
 		}
 	}
 }
@@ -288,23 +260,6 @@ void App_NJ70_ComReport(void)
 	       (unsigned long)nj70_sync_skip);
 	printf("[NJ70]   判读：总帧数应 ≈ 1000×秒数；同步滑过只该在开机出现几十字节\r\n");
 
-	/* 滤波前力信号的 15 Hz 高通 std —— 直接对标论文 Table 3/4 的"力"那一项。
-	 * 和 [CAP] 的 F_meas 行是同一个量的两个版本：
-	 *   F_meas       = 滤波后（19 Hz 低通），力控真正吃的
-	 *   这一行        = 滤波前（原始），论文判据要求的那一份 */
-	if (s_diag_hp_n > 1u)
-	{
-		float var = s_diag_hp_sum2 / (float)s_diag_hp_n;
-
-		printf("[NJ70] 滤波前力 15Hz 高通 std = %.4f N.m（样本 %lu，覆盖 15~500 Hz）\r\n",
-		       (double)sqrtf(var), (unsigned long)s_diag_hp_n);
-		printf("[NJ70]   论文同项 cN 7.21 / cP 0.81 N；上面 [CAP] 的 F_meas 是滤波后的，不能直接比\r\n");
-	}
-	else
-	{
-		printf("[NJ70] 滤波前力 15Hz 高通：样本不足，未统计\r\n");
-	}
-
 	if (tot == 0u)
 	{
 		printf("[NJ70]   一帧都没收到，RS485 没通\r\n");
@@ -328,332 +283,5 @@ void App_NJ70_ComReport(void)
 	nj70_ring_ovf  = 0u;
 	nj70_sync_skip = 0u;
 
-	s_diag_hp_x1   = 0.0f;
-	s_diag_hp_y1   = 0.0f;
-	s_diag_hp_sum2 = 0.0f;
-	s_diag_hp_n    = 0u;
 }
-
-
-/* =====================================================================
- *  NJ70 单独诊断模式（APP_NJ70_PROBE = 1）
- *
- *  目的：主动上传改完之后一帧都收不到，先分清到底是
- *        (a) 一个字节都没来（DMA 没跑 / 接线 / 波特率）
- *        (b) 字节来了但帧头不对（协议不对）
- *        (c) 字节和帧头都对，是解析写错
- *  所以这里不解析、不滤波、不控制，只把原始字节原样打出来。
- *
- *  全程不需要按键，按时间自动跑完四个阶段。
- * ===================================================================== */
-#if (APP_NJ70_PROBE != 0u)
-
-#define PB_HIST_MAX     64u     /* 保留最近 64 字节，够 9 个完整帧 */
-#define PB_DUMP_MAX     28u     /* 一次最多打 28 字节，115200 下约 8 ms */
-
-static uint8_t  s_pb_hist[PB_HIST_MAX];
-static uint16_t s_pb_hist_n  = 0u;
-static uint16_t s_pb_dma_rd  = 0u;
-static uint32_t s_pb_bytes   = 0u;   /* 本阶段收到多少字节 */
-static uint32_t s_pb_frm     = 0u;   /* 本阶段见到多少个 20 4E */
-static uint8_t  s_pb_prev    = 0u;   /* 上一个字节，用来找 20 4E */
-static uint8_t  s_pb_stage   = 0u;
-static uint8_t  s_pb_ok      = 0u;
-static uint8_t  s_pb_hdr_ok  = 0u;   /* 本阶段是否收到过 01 06 回帧 */
-static uint32_t s_pb_t0      = 0u;
-static uint32_t s_pb_tlast   = 0u;
-
-/* 从历史区里找第一个 20 4E，找不到就返回 0（从头打） */
-static uint16_t PB_FindHdr(void)
-{
-	uint16_t i;
-
-	for (i = 0u; (uint16_t)(i + 1u) < s_pb_hist_n; i++)
-	{
-		if ((s_pb_hist[i] == NJ70_HDR0) &&
-		    (s_pb_hist[i + 1u] == NJ70_HDR1))
-		{
-			return i;
-		}
-	}
-	return 0u;
-}
-
-/* 打 hex，前缀由调用者先打出去 */
-static void PB_Dump(uint16_t from, uint16_t maxn)
-{
-	uint16_t i, n;
-
-	if (s_pb_hist_n == 0u)
-	{
-		printf("（无）\r\n");
-		return;
-	}
-
-	n = (uint16_t)(s_pb_hist_n - from);
-	if (n > maxn) n = maxn;
-
-	for (i = 0u; i < n; i++)
-	{
-		printf(" %02X", (unsigned)s_pb_hist[from + i]);
-	}
-	printf("\r\n");
-}
-
-static void PB_ResetStage(void)
-{
-	s_pb_bytes  = 0u;
-	s_pb_frm    = 0u;
-	s_pb_hist_n = 0u;
-	s_pb_prev   = 0u;
-	s_pb_hdr_ok = 0u;
-}
-
-void App_NJ70_ProbeInit(void)
-{
-	s_pb_hist_n = 0u;
-	s_pb_dma_rd = 0u;
-	s_pb_bytes  = 0u;
-	s_pb_frm    = 0u;
-	s_pb_prev   = 0u;
-	s_pb_stage  = 0u;
-	s_pb_ok     = 0u;
-	s_pb_tlast  = 0u;
-
-	printf("\r\n[PB] ============================================\r\n");
-	printf("[PB] NJ70 单独诊断：不进力控、不使能电机\r\n");
-	printf("[PB] ============================================\r\n");
-
-	hdma_usart2_rx.Init.Mode = DMA_CIRCULAR;
-	if (HAL_DMA_Init(&hdma_usart2_rx) != HAL_OK)
-	{
-		printf("[PB] [FAIL] HAL_DMA_Init 返回错误，DMA 没配起来\r\n");
-		return;
-	}
-	if (HAL_UART_Receive_DMA(&huart2, rx_buffer, (uint16_t)sizeof(rx_buffer)) != HAL_OK)
-	{
-		printf("[PB] [FAIL] HAL_UART_Receive_DMA 返回错误，接收没启动\r\n");
-		return;
-	}
-	__HAL_DMA_DISABLE_IT(huart2.hdmarx, DMA_IT_HT);
-	s_pb_ok = 1u;
-
-	printf("[PB] USART2 %lu bps / DMA1_CH6 CIRCULAR / buf %u B\r\n",
-	       (unsigned long)huart2.Init.BaudRate, (unsigned)sizeof(rx_buffer));
-	printf("[PB] 启动后 CNDTR = %u（若一直是 256 说明 DMA 一个字节都没搬）\r\n",
-	       (unsigned)hdma_usart2_rx.Instance->CNDTR);
-	printf("[PB] 时序：1.0s 查静默 / 1.1s 发01 06 / 2.0s 发停止 / 3.0s 发启动1000Hz\r\n");
-
-	s_pb_t0 = HAL_GetTick();
-}
-
-void App_NJ70_ProbeTask(void)
-{
-	uint32_t t;
-	uint16_t ndtr, wr;
-
-	if (s_pb_ok == 0u)
-	{
-		return;                 /* 初始化就失败了，别再空转 */
-	}
-
-	/* ---- 1. 把 DMA 里新到的字节搬进历史区 ---- */
-	ndtr = (uint16_t)hdma_usart2_rx.Instance->CNDTR;
-	wr   = (uint16_t)((sizeof(rx_buffer) - ndtr) & (sizeof(rx_buffer) - 1u));
-
-	if (wr != s_pb_dma_rd)
-	{
-		uint16_t n, i;
-
-		if (wr > s_pb_dma_rd) { n = (uint16_t)(wr - s_pb_dma_rd); }
-		else                  { n = (uint16_t)(sizeof(rx_buffer) - s_pb_dma_rd + wr); }
-
-		if (n > (uint16_t)sizeof(rx_buffer)) n = (uint16_t)sizeof(rx_buffer);
-
-		for (i = 0u; i < n; i++)
-		{
-			uint8_t b = rx_buffer[(uint16_t)((s_pb_dma_rd + i) & (sizeof(rx_buffer) - 1u))];
-
-			if ((s_pb_prev == NJ70_HDR0) && (b == NJ70_HDR1))
-			{
-				s_pb_frm++;
-			}
-			/* 一问一答的回帧：01 06 开头 */
-			if ((s_pb_prev == 0x01u) && (b == 0x06u))
-			{
-				s_pb_hdr_ok = 1u;
-			}
-			s_pb_prev = b;
-
-			if (s_pb_hist_n >= PB_HIST_MAX)
-			{
-				uint16_t k;
-
-				for (k = 1u; k < PB_HIST_MAX; k++)
-				{
-					s_pb_hist[k - 1u] = s_pb_hist[k];
-				}
-				s_pb_hist[PB_HIST_MAX - 1u] = b;
-			}
-			else
-			{
-				s_pb_hist[s_pb_hist_n++] = b;
-			}
-		}
-
-		s_pb_bytes += (uint32_t)n;
-		s_pb_dma_rd = wr;
-	}
-
-	/* ---- 2. 按时间推进 ---- */
-	t = HAL_GetTick() - s_pb_t0;
-
-	switch (s_pb_stage)
-	{
-	case 0u:    /* 0 ~ 1.0 s：什么都不发，看会不会自己冒数据 */
-		if (t >= 1000u)
-		{
-			printf("[PB] [1] t=%.1fs 静默期 %lu 字节 / CNDTR %u\r\n",
-			       (double)t / 1000.0, (unsigned long)s_pb_bytes,
-			       (unsigned)hdma_usart2_rx.Instance->CNDTR);
-			if (s_pb_bytes == 0u)
-			{
-				printf("[PB]     上电静默正常（没数据是对的）\r\n");
-			}
-			else
-			{
-				printf("[PB]     上电就在推数据！上次的 1000Hz 没停掉，最近字节：");
-				PB_Dump(PB_FindHdr(), PB_DUMP_MAX);
-			}
-			s_pb_stage = 1u;
-		}
-		break;
-
-	case 1u:    /* 1.0 s：发 01 06 */
-		{
-			uint8_t q[2];
-
-			q[0] = 0x01u;
-			q[1] = 0x06u;
-
-			PB_ResetStage();
-			Bsp_rs485_tx(q, 2u);
-			printf("[PB] [2] t=%.1fs 发 01 06 一问一答，等 200 ms...\r\n",
-			       (double)t / 1000.0);
-			s_pb_stage   = 2u;
-			s_pb_tlast   = t;
-		}
-		break;
-
-	case 2u:    /* 1.0 s + 200 ms：看回帧 */
-		if ((t - s_pb_tlast) >= 200u)
-		{
-			printf("[PB] [3] t=%.1fs 01 06 回 %lu 字节：",
-			       (double)t / 1000.0, (unsigned long)s_pb_bytes);
-			PB_Dump(0u, PB_DUMP_MAX);
-
-			if (s_pb_bytes == 0u)
-			{
-				printf("[PB]     >> 一问一答也没回帧：波特率不对 / A-B 接反 / 传感器没上电\r\n");
-			}
-			else if (s_pb_hdr_ok != 0u)
-			{
-				printf("[PB]     >> 见到 01 06 回帧：物理层正常，传感器在线\r\n");
-			}
-			else
-			{
-				printf("[PB]     >> 有字节但不是 01 06：波特率不匹配（收到的是噪声）\r\n");
-			}
-
-			s_pb_stage = 3u;
-		}
-		break;
-
-	case 3u:    /* 2.0 s：发停止 */
-		if (t >= 2000u)
-		{
-			uint8_t st[16];
-			uint8_t k;
-
-			for (k = 0u; k < 16u; k++)
-			{
-				st[k] = 0xFFu;
-			}
-			PB_ResetStage();
-			Bsp_rs485_tx(st, 16u);
-			printf("[PB] [4] t=%.1fs 发停止 16x FF\r\n", (double)t / 1000.0);
-			s_pb_stage = 4u;
-			s_pb_tlast = t;
-		}
-		break;
-
-	case 4u:    /* 2.0 s + 500 ms：停止后应该没数据 */
-		if ((t - s_pb_tlast) >= 500u)
-		{
-			printf("[PB] [5] t=%.1fs 停止后 %lu 字节\r\n",
-			       (double)t / 1000.0, (unsigned long)s_pb_bytes);
-			if (s_pb_bytes > 20u)
-			{
-				printf("[PB]     >> 还在推！停止命令没生效\r\n");
-			}
-			else
-			{
-				printf("[PB]     >> 已静默，停止命令生效\r\n");
-			}
-			s_pb_stage = 5u;
-		}
-		break;
-
-	case 5u:    /* 3.0 s：发启动 1000 Hz */
-		if (t >= 3000u)
-		{
-			PB_ResetStage();
-			Dev_NJ70_UploadStart(tx_buffer, 3u);
-			printf("[PB] [6] t=%.1fs 发启动 1000Hz：01 10 01 9A 00 01 02 00 03 EB 6B\r\n",
-			       (double)t / 1000.0);
-			s_pb_stage = 6u;
-			s_pb_tlast = t;
-		}
-		break;
-
-	case 6u:    /* 3.0 s + 500 ms：看启动回帧 */
-		if ((t - s_pb_tlast) >= 500u)
-		{
-			printf("[PB] [7] t=%.1fs 启动后 %lu 字节 / 20 4E 帧 %lu：",
-			       (double)t / 1000.0, (unsigned long)s_pb_bytes,
-			       (unsigned long)s_pb_frm);
-			PB_Dump(PB_FindHdr(), PB_DUMP_MAX);
-
-			if (s_pb_frm == 0u)
-			{
-				printf("[PB]     >> 启动命令没回帧（20 4E）：传感器不认这条命令，或命令被截断\r\n");
-			}
-			else
-			{
-				printf("[PB]     >> 启动成功，20 4E 帧已经在来\r\n");
-			}
-			s_pb_stage = 7u;
-			s_pb_tlast = t;
-		}
-		break;
-
-	default:    /* 4.0 s 起：每秒报一次 */
-		if ((t - s_pb_tlast) >= 1000u)
-		{
-			s_pb_tlast = t;
-			printf("[PB] [8] t=%.1fs 累计 %lu 字节 / %lu 帧/s / CNDTR %u\r\n",
-			       (double)t / 1000.0, (unsigned long)s_pb_bytes,
-			       (unsigned long)s_pb_frm,
-			       (unsigned)hdma_usart2_rx.Instance->CNDTR);
-			printf("[PB]     最近：");
-			PB_Dump(PB_FindHdr(), PB_DUMP_MAX);
-
-			s_pb_frm   = 0u;   /* 每轮清零，得到"帧/秒" */
-			s_pb_bytes = 0u;
-		}
-		break;
-	}
-}
-
-#endif  /* APP_NJ70_PROBE */
 

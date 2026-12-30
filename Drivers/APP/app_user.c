@@ -22,7 +22,7 @@ void App_Led_Task(void)
 	HAL_GPIO_TogglePin(LED0_GPIO_Port, LED0_Pin);
 }
 
-/* 读当前按下的键：0 无 / 1 KEY0 / 2 KEY1，并算出按下沿 */
+/* 读当前按下的键：0 无 / 1 KEY0 / 2 KEY1，并算出按下沿（SFC 分支只用 KEY0） */
 static void Key_read(void)
 {
 	if (HAL_GPIO_ReadPin(KEY0_GPIO_Port, KEY0_Pin) == GPIO_PIN_RESET)
@@ -67,12 +67,6 @@ void App_Key_Task(void)
 		{
 			App_Joint_Adm_Start();
 		}
-	}
-
-	/* KEY1：切 F_cmd 档位（0 -> 0.3 -> 0.5 -> 1.0 -> 2.0 N.m 循环） */
-	if (key_down == 2)
-	{
-		App_Joint_Adm_Key1();
 	}
 
 	/* LED1 常亮 = 有东西在跑 */

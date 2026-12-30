@@ -623,9 +623,6 @@ uint32_t Dev_Joint_TpdoCurCount(void)
  *      sub2 = 0x60FF0020  目标速度（PV 力控，7 字节帧）
  *      sub3 = 0x60600008  运行模式
  *  所以正常情况下连映射都不用改，只改一处：传输类型。
- *  PT 扫频把 sub2 换成 0x60710010（目标力矩，16 位），帧变 5 字节，
- *  由 Dev_Joint_Rpdo1SetupTorque() / Dev_Joint_Rpdo1SendTorque() 配套使用。
- *
  *  注意传输类型出厂是 1（SYNC 同步）。同步型的 RPDO 要收到 SYNC 才把数据搬进
  *  对象字典；不发 SYNC 的话，帧发出去、驱动器也收到了，但目标速度一直是旧值，
  *  现象和"死机"一样。这里优先改 255（收到就生效），改不动就记下 need_sync，
@@ -635,10 +632,8 @@ uint32_t Dev_Joint_TpdoCurCount(void)
 static uint32_t s_rpdo_sent  = 0;
 static uint8_t  s_rpdo_sync  = 0;   /* 1 = 传输类型没改成 255，每拍要发 SYNC */
 
-/* 公共实现：映射固定为 3 项 [控制字(16) | 指令 | 模式(8)]。
- *   m2_want = RPDO_MAP_TARGET_VEL    -> 0x60FF 目标速度(32 位)，帧 7 字节
- *   m2_want = RPDO_MAP_TARGET_TORQUE -> 0x6071 目标力矩(16 位)，帧 5 字节
- * 两种通道一次只用一个（扫频宏 SWEEP_CH_PT 选择），由下面两个包装函数调用。 */
+/* 公共实现：映射固定为 3 项 [控制字(16) | 0x60FF 目标速度(32) | 模式(8)]，
+ * 帧 7 字节。由 Dev_Joint_Rpdo1SetupVel() 调用。 */
 static uint8_t Rpdo1SetupMap(uint32_t m2_want, uint8_t nbyte, const char *what)
 {
     uint32_t cob = 0u, typ = 0u, num = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
@@ -717,11 +712,6 @@ uint8_t Dev_Joint_Rpdo1SetupVel(void)
     return Rpdo1SetupMap(RPDO_MAP_TARGET_VEL, 7u, "目标速度");
 }
 
-uint8_t Dev_Joint_Rpdo1SetupTorque(void)
-{
-    return Rpdo1SetupMap(RPDO_MAP_TARGET_TORQUE, 5u, "目标力矩");
-}
-
 uint8_t Dev_Joint_Rpdo1Send(uint16_t cw, int32_t vel, int8_t mode)
 {
     uint8_t d[7];
@@ -736,28 +726,6 @@ uint8_t Dev_Joint_Rpdo1Send(uint16_t cw, int32_t vel, int8_t mode)
     d[6] = (uint8_t)mode;
 
     if (Bsp_Can_SendData(CAN_ID_STD, (uint32_t)COB_RPDO1(s_node), d, 7u) != HAL_OK)
-    {
-        s_tx_fail_cnt++;
-        return 0u;
-    }
-    s_rpdo_sent++;
-    return 1u;
-}
-
-/* PT 扫频：5 字节 [控制字(16) | 目标力矩 0x6071(16) | 模式(8)]，
- * 和 Dev_Joint_Rpdo1SetupTorque() 的映射配套。 */
-uint8_t Dev_Joint_Rpdo1SendTorque(uint16_t cw, int16_t tau, int8_t mode)
-{
-    uint8_t d[5];
-    uint16_t u = (uint16_t)tau;
-
-    d[0] = (uint8_t)(cw & 0xFFu);
-    d[1] = (uint8_t)((cw >> 8) & 0xFFu);
-    d[2] = (uint8_t)(u & 0xFFu);
-    d[3] = (uint8_t)((u >> 8) & 0xFFu);
-    d[4] = (uint8_t)mode;
-
-    if (Bsp_Can_SendData(CAN_ID_STD, (uint32_t)COB_RPDO1(s_node), d, 5u) != HAL_OK)
     {
         s_tx_fail_cnt++;
         return 0u;
@@ -802,9 +770,8 @@ uint8_t Dev_Joint_ReadPos(int32_t *pos)
     }
 
     /* 节流到 20 Hz。原来 app_nj70 每收到一帧传感器数据（100 Hz）就读一次 0x6064，
-     * 和导纳环 100 Hz 写 0x607A 完全同频，两个请求挤同一个 SDO 状态机；
-     * 读还带 50 ms 阻塞超时，一旦超时就把主循环卡住，目标位置下发跟着断。
-     * 20 Hz 对重力补偿显示和跟随偏差看门狗都够用。 */
+     * 和主循环的 SDO 请求挤同一个状态机；读还带 50 ms 阻塞超时，一旦超时就把
+     * 主循环卡住。20 Hz 对重力补偿和位置看门狗都够用。 */
     if (s_pos_t0 != 0u && (now - s_pos_t0) < DEV_POS_PERIOD_MS)
     {
         if (pos != 0) *pos = s_pos_cache;

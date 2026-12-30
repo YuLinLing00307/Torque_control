@@ -99,9 +99,6 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 	Bsp_Can_Init();    
-#if (APP_NJ70_PROBE != 0u)
-	App_NJ70_ProbeInit();          /* 诊断：不进力控、不使能电机，只读 RS485 */
-#else
 	Dev_Joint_Init(1); 
 	Dev_NJ70_Init(rx_buffer, MAX_RX_BUFFER_SIZE);
 	{
@@ -113,27 +110,17 @@ int main(void)
 		       (nj_ok != 0u) ? "就绪" : "超时",
 		       (double)torque);
 	}
-#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-#if (APP_NJ70_PROBE != 0u)
-		App_NJ70_ProbeTask();        /* 诊断模式：只跑 NJ70，电机不使能 */
-#else
 		App_Led_Task();
 		App_Key_Task();
 		App_NJ70_Task();
 		App_Joint_Task();
-#if (APP_JOINT_HANDPRINT != 0u)
-		App_Joint_HandPrint_Task();  /* 手拨观察：电机不使能，每 100 ms 打绝对位置 + 原始力矩 */
-#else
-		App_Joint_Adm_Task();        /* 导纳环：状态机 + PP 换点 + 发帧（ISR 里只算控制量） */
-#endif
-		// App_Joint_GravScan_Task(); /* PP 8 点扫角，标定重力矩时打开 */
-#endif
+		App_Joint_Adm_Task();        /* 状态机 + 看门狗（控制递推/发帧在 TIM3 ISR） */
 		
     /* USER CODE END WHILE */
 
