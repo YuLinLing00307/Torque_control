@@ -20,7 +20,7 @@ float App_Sfc_Step(float f_nm, float dt_s)
     float acc;
 
 #if (SFC_FAST_N3 != 0)
-    damp = SFC_MU * v * v * fabsf(v);           /* n=3: |v|^(n-1)¡¤v = v2¡¤|v| */
+    damp = SFC_MU * v * v * v;                  /* n=3: |v|^(n-1)¡¤v = |v|2¡¤v = v3£¨´ø·ûºÅ£© */
 #else
     damp = SFC_MU * powf(fabsf(v), SFC_N - 1.0f) * v;
 #endif
