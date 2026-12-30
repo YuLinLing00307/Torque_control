@@ -413,6 +413,16 @@
               <FileType>5</FileType>
               <FilePath>..\Drivers\APP\app_joint.h</FilePath>
             </File>
+            <File>
+              <FileName>app_sfc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Drivers\APP\app_sfc.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sfc.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Drivers\APP\app_sfc.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

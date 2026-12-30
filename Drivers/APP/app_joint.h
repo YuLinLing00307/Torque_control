@@ -11,8 +11,8 @@
  * RS485 1000 Hz 主动上传读 NJ70 力矩（一阶低通 19 Hz，原始值 torque_raw）
  *
  * 本分支只跑 PV 速度模式（0x6060 = 3，0x60FF 目标速度）；
+ * 控制递推调 app_sfc.c 的 SFC 式(20)（参数宏在 app_sfc.h）。
  * jerk 限幅、二阶导纳、PP 换点、扫频/延迟测试、[FC]/[CAP] 日志已移除。
- * Adm_Solve100() 留 SFC 接入点，当前速度指令暂为 0。
  *
  * ISR 里只做递推和发 RPDO，不要碰 SDO、printf、HAL_Delay。
  * 位置反馈走 TPDO，运行期不要用 SDO 轮询 0x6064。
@@ -45,9 +45,8 @@
 #define ADM_PROF_VEL        (45000L)
 
 /* 0x6083 / 0x6084：PV 下是目标速度的爬升率。
- * 3e6 时 0->10 deg/s 约 4.85 ms，对力控的速度指令基本等于阶跃。
- * SFC 扫频/冲击实验若发现被削顶，再按导读调到 3e7。 */
-#define ADM_PV_PROF_ACC     (3000000u)
+ * 3e7 时 0->10 deg/s 约 0.49 ms，小于 2 ms 递推周期，SFC 的速度指令不被削顶。 */
+#define ADM_PV_PROF_ACC     (30000000u)
 
 /* =====================================================================
  *  二、保护阈值
@@ -58,11 +57,14 @@
 /* 力矩方向：传感器读到的是"关节作用在连杆上"的力矩，关节受力相反 */
 #define ADM_TAU_SIGN        (-1.0f)
 
-/* 外力矩看门狗 [N.m]。SFC 冲击实验（>=12 N.m）前按导读 §8.2 放宽 */
-#define ADM_TAU_LIMIT       (8.0f)
+/* 外力矩看门狗 [N.m]。SFC 冲击实验（12~14 N.m）按导读 §8.2 放宽到 20；
+ * 仍是连续 ADM_TAU_STOP_CNT 拍才停，读数取滤波后的 torque。 */
+#define ADM_TAU_LIMIT       (20.0f)
 
-/* 位置偏差（相对启动锚点）超此值停机 counts，25000 = 17 deg */
-#define ADM_FOLLOW_ERR_MAX  (25000)
+/* 位置保护：相对启动锚点的 ±45 deg（65536 counts）。
+ * ISR 里越界方向的速度指令置 0；主循环连续 3 拍(120 ms)仍越界就停机。 */
+#define ADM_POS_LIMIT_DEG   (45.0f)
+#define ADM_POS_LIMIT_CNT   ((int32_t)(ADM_POS_LIMIT_DEG * POS_PER_REV / 360.0f))
 
 #define ADM_POS_AGE_STOP    (200u)                  /* TPDO 200 ms 不来帧 -> 停机 */
 

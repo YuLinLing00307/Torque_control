@@ -1,5 +1,6 @@
 #include "app_joint.h"
 #include "app_nj70.h"
+#include "app_sfc.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -10,9 +11,9 @@ extern TIM_HandleTypeDef htim3;
  *  关节控制（SFC 复现分支）
  *
  *  500 Hz 递推在 TIM3 ISR 里做，算完速度指令直接发 RPDO：
- *      外力矩 tau_ext = (torque - 重力矩) * ADM_TAU_SIGN
- *      vel_cmd = SFC(tau_ext)            <- Adm_Solve100() 留的接入点
- *      0x60FF = vel_cmd（限 +/-PVFC_VEL_MAX）
+ *      外力矩 tau_ext = (torque_raw - 重力矩) * ADM_TAU_SIGN
+ *      vel_cmd = App_Sfc_Step(tau_ext, ADM_DT)   SFC 式(20)，输出 counts/s
+ *      0x60FF = vel_cmd（限 +/-PVFC_VEL_MAX，±45 deg 软限位）
  *
  *  主循环负责取 TPDO、跑启动状态机、看门狗和停机诊断。
  *  两边只通过 volatile 变量通信。ISR 里不碰 SDO / printf / HAL_Delay。
@@ -148,8 +149,9 @@ static void Adm_PollTpdo(void)
  * ------------------------------------------------------------------- */
 static void Adm_Solve100(void)
 {
-    float tau_ext;
-    float vel_cmd;
+    int32_t pos_err;
+    float   tau_ext;
+    float   vel_cmd;
 
     s_adm_beat++;
 
@@ -157,13 +159,19 @@ static void Adm_Solve100(void)
      * 它只取决于真实姿态，所以用 pos_fdb 不用指令，避免跟随误差变成伪外力。 */
     s_adm_tau_grav = App_Joint_GetGravityTorque(s_adm_pos_fdb);
 
-    /* 外力矩 = 传感器读数 - 该姿态下的重力矩（与力控同符号约定） */
-    tau_ext = (torque - s_adm_tau_grav) * ADM_TAU_SIGN;
+    /* 外力矩 = 未滤波传感器读数 - 该姿态下的重力矩（与力控同符号约定）。
+     * 用 torque_raw 绕开 NJ70 的 19.2 Hz 一阶低通（8.3 ms）；
+     * 位置冻结后 torque_raw_after_comp 用的缓存位置不再更新，所以这里每拍现减重力。 */
+    tau_ext = (torque_raw - s_adm_tau_grav) * ADM_TAU_SIGN;
 
-    /* ---- SFC 接入点：输入 tau_ext [N.m]，输出 vel_cmd [counts/s] ----
-     * 接入前占位 = 0：PV 速度环把臂刹在原地，不会自行走动。 */
-    vel_cmd = 0.0f;
-    (void)tau_ext;
+    /* SFC 式(20)：输入 tau_ext [N.m]，输出 vel_cmd [counts/s] */
+    vel_cmd = App_Sfc_Step(tau_ext, ADM_DT);
+
+    /* 软限位：越过 ±ADM_POS_LIMIT_DEG 后不再往外发速度，允许往回走。
+     * 主循环看门狗连续 3 拍仍越界就停机。 */
+    pos_err = s_adm_pos_fdb - s_adm_pos_home;
+    if ((pos_err >  ADM_POS_LIMIT_CNT) && (vel_cmd > 0.0f)) vel_cmd = 0.0f;
+    if ((pos_err < -ADM_POS_LIMIT_CNT) && (vel_cmd < 0.0f)) vel_cmd = 0.0f;
 
     if (vel_cmd >  PVFC_VEL_MAX) vel_cmd =  PVFC_VEL_MAX;
     if (vel_cmd < -PVFC_VEL_MAX) vel_cmd = -PVFC_VEL_MAX;
@@ -231,8 +239,11 @@ static void App_Joint_Adm_Step(void)
         printf("\r\n[ADM] ===== 启动（PV 速度模式 · %u Hz 递推）=====\r\n",
                (unsigned)(ADM_ISR_HZ / ADM_SUB));
         printf("[ADM] 速度上限 +/-%.0f counts/s\r\n", (double)PVFC_VEL_MAX);
-        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms)，位置偏差 %ld counts x 3 拍(120 ms)\r\n",
-               (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT, (long)ADM_FOLLOW_ERR_MAX);
+        printf("[ADM] SFC n=%.1f m=%.2f mu=%.1f g=%.3f  力输入=torque_raw(未滤波)\r\n",
+               (double)SFC_N, (double)SFC_M, (double)SFC_MU, (double)SFC_G);
+        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms)，位置保护 +/-%.0f deg (%ld counts) x 3 拍(120 ms)\r\n",
+               (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
+               (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
          * 否则传感器晚到几十 ms 就直接判死。这里最多等 500 ms。 */
         if (App_NJ70_WaitReady(500u) == 0u)
@@ -325,7 +336,7 @@ static void App_Joint_Adm_Step(void)
         break;
 
     case 6u:
-        /* PV 下 0x6083/0x6084 是目标速度的爬升率，3e6 基本等于阶跃。 */
+        /* PV 下 0x6083/0x6084 是目标速度的爬升率，3e7 让 2 ms 速度指令不被削顶。 */
         if (!Adm_Wr(OD_PROFILE_ACCEL, 0u, (uint32_t)ADM_PV_PROF_ACC, 4u))
             printf("[WARN] 写 0x6083 失败 abort=0x%08lX\r\n",
                    (unsigned long)Dev_Joint_SdoAbortCode());
@@ -481,6 +492,7 @@ static void App_Joint_Adm_Step(void)
         s_pvfc_txok    = 0u;
         s_pvfc_txbad   = 0u;
 
+        App_Sfc_Reset();      /* SFC 内部速度状态清零，从静止开始 */
         /* TIM3 提到 1 kHz：PSC 固定 71（1 MHz），ARR 从 10000-1 改成 999 */
         htim3.Instance->ARR = (uint32_t)(ADM_TIM_ARR - 1u);
         htim3.Instance->EGR = TIM_EGR_UG;
@@ -532,6 +544,7 @@ void App_Joint_Adm_Stop(void)
     was_run   = (s_adm_step == ADM_STEP_RUN) ? 1u : 0u;
     s_adm_run = 0u;
     HAL_TIM_Base_Stop_IT(&htim3);
+    App_Sfc_Reset();
 
     /* 先清 SDO 残留：停定时器那一刻可能还有一帧在飞，
      * 不清掉的话下面每一条诊断读都会立刻失败。 */
@@ -609,7 +622,7 @@ void App_Joint_Adm_Stop(void)
     {
     case ADM_STOP_KEY:  printf("按键\r\n");                            break;
     case ADM_STOP_TAU:  printf("外力矩超 %.1f N.m\r\n", (double)ADM_TAU_LIMIT); break;
-    case ADM_STOP_ERR:  printf("位置偏差超 %ld counts\r\n", (long)ADM_FOLLOW_ERR_MAX); break;
+    case ADM_STOP_ERR:  printf("位置超 +/-%.0f deg\r\n", (double)ADM_POS_LIMIT_DEG); break;
     case ADM_STOP_FDB_LOST: printf("位置反馈断流（TPDO 不来帧）\r\n");  break;
     case ADM_STOP_DRV_FAULT:
         printf("驱动器自身故障 0x%04lX (%s)\r\n",
@@ -749,11 +762,11 @@ void App_Joint_Adm_Task(void)
         return;
     }
 
-    /* ---- 看门狗 3：位置偏差（相对启动锚点）----
+    /* ---- 看门狗 3：位置（相对启动锚点）----
      * PV 下没有位置目标，盯住 pos_fdb 离启动点多远；连续 3 拍（120 ms）
-     * 超 ADM_FOLLOW_ERR_MAX（17 deg）停机。 */
-    err = s_adm_pos_fdb - s_adm_pos_ref;
-    if ((err > ADM_FOLLOW_ERR_MAX) || (err < -ADM_FOLLOW_ERR_MAX))
+     * 超 ±45 deg 停机（ISR 里越界方向的速度指令已经置 0）。 */
+    err = s_adm_pos_fdb - s_adm_pos_home;
+    if ((err > ADM_POS_LIMIT_CNT) || (err < -ADM_POS_LIMIT_CNT))
     {
         if (s_adm_err_cnt < 200u) s_adm_err_cnt++;
         if (s_adm_err_cnt >= 3u)

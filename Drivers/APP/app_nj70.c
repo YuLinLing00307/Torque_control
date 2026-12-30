@@ -155,8 +155,8 @@ static void NJ70_ParseRing(void)
 			torque_first_flag = 1;
 		}
 
-		/* 扣重力矩。torque_raw_after_comp 是 SFC 的力输入（滤波前），
-		 * torque_after_comp 是低通后的同一路，只作对照。 */
+		/* 扣重力矩，只作诊断：控制环里位置冻结后 s_pos_cache 不再更新，
+		 * SFC 的力输入在 app_joint.c 用 torque_raw 减 500 Hz 现算的重力矩。 */
 		if (Dev_Joint_ReadPos(&pos))
 		{
 			float grav = App_Joint_GetGravityTorque(pos);
