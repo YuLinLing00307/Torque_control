@@ -71,68 +71,17 @@ static volatile float   s_fc_tau_meas  = 0.0f;    /* 臂实际输出力矩 [N.m] = torq
 static volatile float   s_fc_delta_pos = 0.0f;    /* 位置偏移（积分器状态）：相对 pos_ref [counts] */
 static float            s_fc_delta_prev = 0.0f;   /* 上上拍的偏移，二阶导纳的 d2 */
 
-#if (APP_JOINT_JERKLIM != 0u)
-/* jerk 限幅器的三个历史点（相对 pos_ref [counts]），式 (28) 的状态就是这三个数。
- * d1 = q_{k-1}，d2 = q_{k-2}，d3 = q_{k-3}。 */
-static float    s_jk_d1    = 0.0f;
-static float    s_jk_d2    = 0.0f;
-static float    s_jk_d3    = 0.0f;
-static float    s_jk_j     = 0.0f;               /* 本拍实际用的 jerk [counts/s^3] */
-static float    s_jk_a     = 0.0f;               /* 本拍加速度 [counts/s^2]，纯测量 */
-static float    s_jk_v     = 0.0f;               /* 本拍速度 [counts/s]，纯测量 */
-static float    s_jk_jpk   = 0.0f;               /* |jerk| 峰值 */
-static float    s_jk_apk   = 0.0f;               /* |加速度| 峰值 */
-static float    s_jk_spk   = 0.0f;               /* |j*| 峰值：不限幅时会用的 jerk */
-static float    s_jk_himin = 0.0f;               /* 见过的最小上界 hi */
-static float    s_jk_lomax = 0.0f;               /* 见过的最大下界 lo（几乎是负数，只作参考） */
-static float    s_jk_band  = -1.0f;              /* 限幅带最窄宽度 hi-lo，-1 = 还没记 */
-static float    s_jk_thi   = 0.0f;               /* 带最窄那一拍的 hi */
-static float    s_jk_tlo   = 0.0f;               /* 带最窄那一拍的 lo */
-static uint32_t s_jk_hi    = 0u;                 /* 被上限砍掉的拍数 */
-static uint32_t s_jk_lo    = 0u;                 /* 被下限砍掉的拍数 */
-/* ---- 2026-12-09：j* 峰值定位（只在停机回放，运行期只写 RAM） ----
- * 起因：日志 |j*| 峰 9e8 = J 的 36 倍，但按 1.9 Hz / 1800 counts 的物理运动
- * 算 A*w^3 只有 3e6 = J 的 0.12 倍，两个数差 300 倍 -> j* 里混进了非物理的
- * 阶跃。这里把峰值那一拍连同前 9 拍的 (travel, a1, err_tau) 抄一份，停机
- * 看是哪一拍跳的、跳之前 err_tau 有没有台阶。
- * 换算：|j*| * T^3 就是三阶差分折成 counts。J*T^3 = 0.2 counts，也就是说
- * 任何 1 count 的三阶差分都已经超限 5 倍，所以这一列必须看 counts 别看 e8。 */
-#define JK_TR_N     (10u)
-static float    s_jk_tr_d[JK_TR_N];          /* 最近 10 拍实际落下的 travel */
-static float    s_jk_tr_a[JK_TR_N];          /* 最近 10 拍的 a1 */
-static float    s_jk_tr_e[JK_TR_N];          /* 最近 10 拍的 err_tau */
-static uint8_t  s_jk_tr_w    = 0u;
-static uint8_t  s_jk_tr_n    = 0u;
-static float    s_jk_ebuf    = 0.0f;         /* 调用者本拍塞进来的 err_tau */
-static float    s_jk_pkj     = 0.0f;         /* 峰值 |j*| */
-static float    s_jk_pkd     = 0.0f;         /* 峰值那拍的 dstar */
-static float    s_jk_pka     = 0.0f;         /* 峰值那拍的 a1 */
-static float    s_jk_pke     = 0.0f;         /* 峰值那拍的 err_tau */
-static uint32_t s_jk_pkt     = 0u;           /* 峰值发生在第几拍（s_adm_beat） */
-static uint8_t  s_jk_pkf     = 0u;           /* 峰值那拍 0 = 没撞 1 = 上界 2 = 下界 */
-static float    s_jk_snap_d[JK_TR_N];        /* 峰值时刻的历史快照 */
-static float    s_jk_snap_a[JK_TR_N];
-static float    s_jk_snap_e[JK_TR_N];
-#endif
-
 /* 500 Hz 环形缓存：停机后统一算振动指标，运行期不打印。
  * 存电流是学论文用电机电流当"力"看（NJ70 力通道只有 19 Hz 一阶低通，
  * 耳朵听到的高频抖动在传感器力数据里基本没有）。
- * 2026-11-19：从 jerk 块里搬出来 —— APP_JOINT_JERKLIM = 0 也要采，
- * 因为 =0 是基线，没有它就没法回答"限幅到底有没有用"。 */
-static float    s_cap_cur[JK_BUF_N];
-static float    s_cap_vel[JK_BUF_N];
-static float    s_cap_tau[JK_BUF_N];
-/* 2026-11-20：论文 Table 3/4 的判据是位置 / 速度 / 加速度 / jerk / 力五项
- * 的 15 Hz 高通标准差。原来只采了电流、F_meas、vel_cmd 三项，位置和加速度一
- * 直没测过，而论文恰恰就报这两项。
- * 位置用实际反馈 s_adm_pos_fdb，加速度用指令二阶差分 s_jk_a，稳态下指令和
- * 实际只差 60 counts，可以近似。 */
-static float    s_cap_pos[JK_BUF_N];              /* 实际位置 [counts] */
-#if (APP_JOINT_JERKLIM != 0u)
-static float    s_cap_acc[JK_BUF_N];              /* 位置指令加速度 [counts/s^2] */
-#endif
-static uint16_t s_cap_n    = 0u;                 /* 已填拍数，饱和在 JK_BUF_N */
+ * 2026-11-20：按论文 Table 3/4 的判据记 位置 / 速度 / F_meas / 电流 四路
+ * 15 Hz 高通标准差；加速度通道随 jerk 限幅器一起清理了。
+ * 位置用实际反馈 s_adm_pos_fdb。 */
+static float    s_cap_cur[CAP_BUF_N];
+static float    s_cap_vel[CAP_BUF_N];
+static float    s_cap_tau[CAP_BUF_N];
+static float    s_cap_pos[CAP_BUF_N];              /* 实际位置 [counts] */
+static uint16_t s_cap_n    = 0u;                 /* 已填拍数，饱和在 CAP_BUF_N */
 static uint16_t s_cap_w    = 0u;                 /* 下一个写位置 */
 
 /* ---- Experiment 2: pd ramp state (Mae 2024 Sec. 4.3) ---- */
@@ -347,153 +296,9 @@ static uint8_t Adm_PpSend(int32_t tgt)
  *  三、控制核心：500 Hz 递推 + TIM3 中断
  * ===================================================================== */
 
-#if (APP_JOINT_JERKLIM != 0u)
-/* ---------------------------------------------------------------------
- *  jerk 限幅：论文式 (28) 少掉线性部分的版本
- *
- *  输入 dstar = q*_k - pos_ref（积分器想去的地方），返回真正给出去的
- *  d_k = q_k - pos_ref，同时把 d1/d2/d3 往前推一格。
- *
- *  M = K = 0 时式 (28a) 化简成 q*_k = q_{k-1} + (T/B)*f_k，也就是调用者
- *  算好的 dstar，所以这里只剩下式 (28b)(28e)~(28m)。
- *
- *  式 (28k) 的区间 L_k = [max(下界们), min(上界们)]：
- *      速度项  V      把 |v + P*a| 压回 [-V, V]
- *      加速度项 A     把 |a| 压回 [-A, A]
- *      jerk项  J(a)   把 jerk 压回一个随 a 移动的区间（cP 的自适应部分）
- *  j_k = proj_L(j*_k)，然后 q_k = 3q_{k-1} - 3q_{k-2} + q_{k-3} + T^3*j_k。
- *
- *  没触发限幅时 j_k = j*_k，q_k 和"直接令 q_k = q*_k"完全等价 —— 也就是
- *  说 APP_JOINT_JERKLIM = 0 和 = 1 只在限幅真的咬住时才有区别。
- * ------------------------------------------------------------------- */
-static float Adm_JerkLimit(float dstar)
-{
-    const float T  = ADM_DT;
-    const float T2 = ADM_DT * ADM_DT;
-    float v1, a1, jstar, vb, vt, ab, at, jb, jt, lo, hi, j, dk;
-    uint8_t hitf;
-
-    /* 上一拍的运动状态（式 28c 28d） */
-    v1 = (s_jk_d1 - s_jk_d2) / T;
-    a1 = (s_jk_d1 - 2.0f * s_jk_d2 + s_jk_d3) / T2;
-
-    /* 期望 jerk（式 28b） */
-    jstar = (dstar - 3.0f * s_jk_d1 + 3.0f * s_jk_d2 - s_jk_d3) / (T2 * T);
-
-    /* 速度上限（式 28e 28f）：分母 T^2 + P*T 就是"软逼近"的实现 */
-    vb = (-JK_V - v1 - (T + JK_P) * a1) / (T2 + JK_P * T);
-    vt = ( JK_V - v1 - (T + JK_P) * a1) / (T2 + JK_P * T);
-
-    /* 加速度上限（式 28g 28h） */
-    ab = (-JK_A - a1) / T;
-    at = ( JK_A - a1) / T;
-
-#if (APP_JOINT_JERKLIM == 1)
-    /* cP：jerk 上限随加速度移动（式 7c / 28i / 28j）
-     * 加速度为正（冲出去）-> 正 jerk 收紧到 +JK_JY 一侧、负 jerk 放开到 -JK_J；
-     * 加速度为负则相反。就是论文 Fig.3(c) 那两个被"切掉角"的象限。 */
-    jb = (-JK_H * a1 - JK_JS) / (1.0f + JK_H * T);
-    if (jb > -JK_JY) jb = -JK_JY;
-    if (jb < -JK_J)  jb = -JK_J;
-
-    jt = (-JK_H * a1 + JK_JS) / (1.0f + JK_H * T);
-    if (jt <  JK_JY) jt =  JK_JY;
-    if (jt >  JK_J)  jt =  JK_J;
-#else
-    /* cN：固定 [-J, J]，论文里专门用来对比的那个简化版 */
-    jb = -JK_J;
-    jt =  JK_J;
-#endif
-
-    lo = vb;  if (ab > lo) lo = ab;  if (jb > lo) lo = jb;
-    hi = vt;  if (at < hi) hi = at;  if (jt < hi) hi = jt;
-
-    /* 参数不满足式 (32) 时 L_k 会是空集（下界高于上界），这时把 j 钉在 hi，
-     * 免得空区间里乱跳。正常参数不会走到这里。 */
-    if (lo > hi) lo = hi;
-
-    /* j* 和 lo/hi 都记一笔，停机后看：
-     * j* 长期落在 [lo,hi] 里 = 限幅器白装；j* 经常被夹 = 真在起作用。 */
-    if (jstar < 0.0f) { if (-jstar > s_jk_spk) s_jk_spk = -jstar; }
-    else              { if ( jstar > s_jk_spk) s_jk_spk =  jstar; }
-    if ((s_jk_himin == 0.0f) || (hi < s_jk_himin)) s_jk_himin = hi;
-    /* s_jk_lomax 初值是 0，而 lo 几乎永远是负数，所以它长期停在 0 ——
-     * 上一版报表里那个 "lo = +0" 就是它，不是限幅器真把下界抬到 0 了。
-     * hi 和 lo 分别取 min/max 时来自不同拍，配对解读没有意义，所以另记一组
-     * "带最窄那一拍"的 (hi, lo)。 */
-    if (lo > s_jk_lomax) s_jk_lomax = lo;
-    if ((s_jk_band < 0.0f) || ((hi - lo) < s_jk_band))
-    {
-        s_jk_band = hi - lo;
-        s_jk_thi  = hi;
-        s_jk_tlo  = lo;
-    }
-
-    j = jstar;
-    hitf = 0u;
-    if (j > hi) { j = hi; s_jk_hi++; hitf = 1u; }
-    if (j < lo) { j = lo; s_jk_lo++; hitf = 2u; }
-
-    /* ---- 换新峰就抄一份前 JK_TR_N 拍；不每拍都抄，ISR 里只多几次判断 ---- */
-    {
-        float jabs = (jstar < 0.0f) ? -jstar : jstar;
-
-        if (jabs > s_jk_pkj)
-        {
-            uint8_t k;
-
-            s_jk_pkj = jabs;
-            s_jk_pkd = dstar;
-            s_jk_pka = a1;
-            s_jk_pke = s_jk_ebuf;
-            s_jk_pkt = s_adm_beat;
-            s_jk_pkf = hitf;
-
-            for (k = 0u; k < (uint8_t)JK_TR_N; k++)
-            {
-                uint8_t idx = (uint8_t)((s_jk_tr_w + k) % (uint8_t)JK_TR_N);
-
-                s_jk_snap_d[k] = s_jk_tr_d[idx];
-                s_jk_snap_a[k] = s_jk_tr_a[idx];
-                s_jk_snap_e[k] = s_jk_tr_e[idx];
-            }
-        }
-    }
-
-    /* 式 (28m) */
-    dk = 3.0f * s_jk_d1 - 3.0f * s_jk_d2 + s_jk_d3 + T2 * T * j;
-
-    /* 位置上限只在后面的软限位（±ADM_LIMIT_CNT = ±45 deg）里钳一道：
-     * 钳住时那里会把 s_jk_d1/d2/d3 一起对齐到钳位值（抗饱和）。
-     * 不要在这里再钳一次：硬钳位不配状态对齐会把三阶差分打出假加速度，
-     * L_k 变空集，单拍指令弹出几千 counts（2026-12-16 实测 4114）。 */
-    s_jk_d3 = s_jk_d2;
-    s_jk_d2 = s_jk_d1;
-    s_jk_d1 = dk;
-
-    s_jk_j = j;
-    s_jk_v = (s_jk_d1 - s_jk_d2) / T;
-    s_jk_a = (s_jk_d1 - 2.0f * s_jk_d2 + s_jk_d3) / T2;
-
-    if (s_jk_j < 0.0f) { if (-s_jk_j > s_jk_jpk) s_jk_jpk = -s_jk_j; }
-    else               { if ( s_jk_j > s_jk_jpk) s_jk_jpk =  s_jk_j; }
-    if (s_jk_a < 0.0f) { if (-s_jk_a > s_jk_apk) s_jk_apk = -s_jk_a; }
-    else               { if ( s_jk_a > s_jk_apk) s_jk_apk =  s_jk_a; }
-
-    /* 环推一格：存这一拍实际落下的 dk，下一拍它就是 d1 */
-    s_jk_tr_d[s_jk_tr_w] = dk;
-    s_jk_tr_a[s_jk_tr_w] = a1;
-    s_jk_tr_e[s_jk_tr_w] = s_jk_ebuf;
-    s_jk_tr_w = (uint8_t)((s_jk_tr_w + 1u) % (uint8_t)JK_TR_N);
-    if (s_jk_tr_n < (uint8_t)JK_TR_N) s_jk_tr_n++;
-
-
-    return dk;
-}
-#endif   /* APP_JOINT_JERKLIM != 0 */
 
 /* ---------------------------------------------------------------------
- *  采样：ISR 每拍（500 Hz）调一次，把五路采样写进 RAM（JERKLIM=0 时少 acc 一路）。
+ *  采样：ISR 每拍（500 Hz）调一次，把四路采样写进 RAM。
  *  运行期一律不 printf —— 串口一帧 40 字节要 3.5 ms @115200，比整拍还长，
  *  打一次就把节拍拖歪一次。
  * ------------------------------------------------------------------- */
@@ -503,13 +308,9 @@ static void Adm_Capture(void)
     s_cap_vel[s_cap_w] = s_pvfc_vel;
     s_cap_tau[s_cap_w] = s_fc_tau_meas;
     s_cap_pos[s_cap_w] = (float)s_adm_pos_fdb;
-#if (APP_JOINT_JERKLIM != 0u)
-    s_cap_acc[s_cap_w] = s_jk_a;      /* 本拍刚在 Adm_JerkLimit 里算完 */
-#endif
-
     s_cap_w++;
-    if (s_cap_w >= (uint16_t)JK_BUF_N) s_cap_w = 0u;
-    if (s_cap_n < (uint16_t)JK_BUF_N)  s_cap_n++;
+    if (s_cap_w >= (uint16_t)CAP_BUF_N) s_cap_w = 0u;
+    if (s_cap_n < (uint16_t)CAP_BUF_N)  s_cap_n++;
 }
 
 /* ---------------------------------------------------------------------
@@ -535,14 +336,14 @@ static void Adm_CapStat(const char *name, const float *x, float k, const char *u
         return;
     }
 
-    start = (s_cap_n < (uint16_t)JK_BUF_N) ? 0u : s_cap_w;
+    start = (s_cap_n < (uint16_t)CAP_BUF_N) ? 0u : s_cap_w;
 
     /* skip：窗口够长才丢收敛段 */
     skip = (n > (uint16_t)(CAP_SETTLE_N + 100u)) ? (uint16_t)CAP_SETTLE_N : 0u;
 
     for (i = 0u; i < n; i++)
     {
-        uint16_t idx = (uint16_t)((start + i) % (uint16_t)JK_BUF_N);
+        uint16_t idx = (uint16_t)((start + i) % (uint16_t)CAP_BUF_N);
         float v = x[idx] * k;
 
         if (i == 0u) { y = 0.0f; xp = v; yl = 0.0f; }   /* xp 用首点，不用 0：否则 y1=alpha*v1 是个大瞬态 */
@@ -596,11 +397,6 @@ static void Adm_CapStat(const char *name, const float *x, float k, const char *u
     }
 }
 
-#if (APP_JOINT_JERKLIM != 0u)
-static void Adm_JerkReport(void);      /* 定义在下面 */
-static void Adm_JerkPeakReport(void);  /* 定义在下面 */
-#endif
-
 static void Adm_CapReport(void)
 {
     printf("[CAP] 振动指标（窗口 %u 拍 = %.1f s @%u Hz）\r\n",
@@ -610,16 +406,16 @@ static void Adm_CapReport(void)
     if (Dev_Joint_TpdoCurCount() == 0u)
         printf("[CAP]   !! 0x6078 电流帧一帧都没收到，下面电流那行全是 0,别信\r\n");
 
-    /* 顺序按论文 Table 3/4：这里打 位置 / 速度 / 加速度 / F_meas / 电流，
-     * jerk 那项由 Adm_JerkReport 单独打。
+    /* 顺序按论文 Table 3/4：这里打 位置 / 速度 / F_meas / 电流
+     * （加速度、jerk 两项随限幅器清理了）。
      * 力那项只能当参考：NJ70 到 19 Hz 就截止，15 Hz 高通之后只剩 15~19 Hz
      * 一条缝，数值比论文小 600 多倍。 */
     {
         /* 窗口内臂到底动了多少：末段 2.8 s 若正好落在静止段，
          * 力/振动标准差会低得离谱，跟另一轮不可比。这一行用来防误判。 */
-        uint16_t st = (s_cap_n < (uint16_t)JK_BUF_N) ? 0u : s_cap_w;
+        uint16_t st = (s_cap_n < (uint16_t)CAP_BUF_N) ? 0u : s_cap_w;
         uint16_t i0 = st;
-        uint16_t i1 = (uint16_t)((st + s_cap_n + (uint16_t)JK_BUF_N - 1u) % (uint16_t)JK_BUF_N);
+        uint16_t i1 = (uint16_t)((st + s_cap_n + (uint16_t)CAP_BUF_N - 1u) % (uint16_t)CAP_BUF_N);
         float dpos = s_cap_pos[i1] - s_cap_pos[i0];
 
         printf("[CAP]   窗口内臂实际位移 %+.0f counts (%+.2f deg)：%s\r\n",
@@ -629,20 +425,11 @@ static void Adm_CapReport(void)
     }
     Adm_CapStat("位置",   s_cap_pos, 1.0f, "counts",    0.0f);
     Adm_CapStat("速度",   s_cap_vel, 1.0f, "counts/s",  0.0f);
-#if (APP_JOINT_JERKLIM != 0u)
-    Adm_CapStat("加速度", s_cap_acc, 1.0f, "counts/s^2", 0.0f);
-#endif
     Adm_CapStat("F_meas", s_cap_tau, 1.0f, "N.m",      0.0f);
     Adm_CapStat("电流",   s_cap_cur, 1.0f, "‰ 额定",  0.2008f);
-    printf("[CAP]   1 rad = 83447 counts；论文 Table 3/4 是这五项 @15 Hz 高通\r\n");
+    printf("[CAP]   1 rad = 83447 counts；论文 Table 3/4 是五项 @15 Hz 高通，本分支只留四项\r\n");
     printf("[CAP]   例外：电流那行额外串了 20 Hz 低通，标签写成「带通15-20Hz」\r\n");
-#if (APP_JOINT_JERKLIM != 0u)
-    Adm_JerkReport();
-    Adm_JerkPeakReport();
-#else
-    printf("[CAP] jerk 限幅 = 关（APP_JOINT_JERKLIM=0，纯积分 + FC_DELTA_STEP 限斜率）\r\n");
-    printf("[CAP]   这一轮是基线：和 =1/=2 比 F_meas / vel_cmd 的高通标准差\r\n");
-#endif
+    printf("[CAP] 位置指令只受 FC_DELTA_STEP 限斜率（jerk 限幅器已从本分支清理）\r\n");
 }
 
 /* ---------------------------------------------------------------------
@@ -765,88 +552,6 @@ static void Adm_FcDump(void)
 }
 
 
-#if (APP_JOINT_JERKLIM != 0u)
-/* jerk 限幅自己的统计，单独一个函数 —— 这样 =0 时整块不编译，
- * Adm_CapReport 的振动指标照样能出。 */
-static void Adm_JerkReport(void)
-{
-    printf("[CAP] jerk 限幅：|j|峰 %.0f  |j*|峰 %.0f  |a|峰 %.0f counts/s^2 (上限 %.0f)\r\n",
-           (double)s_jk_jpk, (double)s_jk_spk, (double)s_jk_apk, (double)JK_A);
-    printf("[CAP] 最紧上界 hi = %+.0f   最宽下界 lo = %+.0f counts/s^3 (Jy %.0f / J %.0f)\r\n",
-           (double)s_jk_himin, (double)s_jk_lomax, (double)JK_JY, (double)JK_J);
-    if (s_jk_band >= 0.0f)
-    {
-        printf("[CAP] 带最窄那拍：hi = %+.0f  lo = %+.0f  带宽 %.0f counts/s^3\r\n",
-               (double)s_jk_thi, (double)s_jk_tlo, (double)s_jk_band);
-        if ((s_jk_thi <= (JK_JY + 1.0f)) && (s_jk_tlo >= (-JK_JY - 1.0f)))
-            printf("[CAP] !! 斜线贴在 +-Jy 上 -> cP 的自适应部分没起作用，只剩固定钳位\r\n");
-    }
-    if (s_jk_spk <= s_jk_himin)
-        printf("[CAP] !! |j*| 全程没超过上界 -> 限幅器原样放行，装等于没装\r\n");
-    else
-        printf("[CAP] 撞上限 %lu 拍 / 撞下限 %lu 拍，共 %lu 拍（%.1f%% 在限幅）\r\n",
-               (unsigned long)s_jk_hi, (unsigned long)s_jk_lo, (unsigned long)s_adm_beat,
-               (double)(100.0f * (float)(s_jk_hi + s_jk_lo) / (float)((s_adm_beat != 0u) ? s_adm_beat : 1u)));
-}
-
-/* j* 峰值定位报表：只在停机后打。 */
-static void Adm_JerkPeakReport(void)
-{
-    const float t3 = ADM_DT * ADM_DT * ADM_DT;
-    uint8_t     k;
-
-    printf("\r\n[JKPK] |j*| 峰 %.0f counts/s^3 @ %lu ms（第 %lu 拍）  = J 的 %.1f 倍\r\n",
-           (double)s_jk_pkj,
-           (unsigned long)(s_jk_pkt * 2u), (unsigned long)s_jk_pkt,
-           (double)(s_jk_pkj / ((JK_J > 0.0f) ? JK_J : 1.0f)));
-    printf("[JKPK]   环缓冲 %u/%u 拍    折成三阶差分 %.3f counts    J*T^3 = %.3f counts\r\n",
-           (unsigned)s_jk_tr_n, (unsigned)JK_TR_N,
-           (double)(s_jk_pkj * t3), (double)(JK_J * t3));
-    printf("[JKPK]   那一拍：a1 = %+.0f counts/s^2   d* = %+.2f   err_tau = %+.4f N.m   撞%s\r\n",
-           (double)s_jk_pka, (double)s_jk_pkd, (double)s_jk_pke,
-           (s_jk_pkf == 1u) ? "上界" : ((s_jk_pkf == 2u) ? "下界" : "没撞"));
-    printf("[JKPK]    k   travel[counts]      a1[counts/s^2]   err_tau[N.m]   d3(travel)\r\n");
-    printf("[JKPK]    k = 0 是峰值本拍；那一行的 d3 就等于 j*T^3，跟上一行报的数字一致\r\n");
-
-    for (k = 0u; k < (uint8_t)JK_TR_N; k++)
-    {
-        float d3 = 0.0f;
-
-        if (k >= 3u)
-        {
-            d3 = s_jk_snap_d[k] - 3.0f * s_jk_snap_d[k - 1u]
-               + 3.0f * s_jk_snap_d[k - 2u] - s_jk_snap_d[k - 3u];
-        }
-        printf("[JKPK] %+4d %15.2f %18.0f %+14.4f %13.3f\r\n",
-               (int)k - (int)((uint8_t)JK_TR_N),
-               (double)s_jk_snap_d[k], (double)s_jk_snap_a[k],
-               (double)s_jk_snap_e[k], (double)d3);
-    }
-
-    printf("[JKPK] %+4d %15.2f %18.0f %+14.4f %13.3f\r\n",
-           0,
-           (double)s_jk_pkd, (double)s_jk_pka, (double)s_jk_pke,
-           (double)(s_jk_pkd
-                    - 3.0f * s_jk_snap_d[(uint8_t)JK_TR_N - 1u]
-                    + 3.0f * s_jk_snap_d[(uint8_t)JK_TR_N - 2u]
-                    - s_jk_snap_d[(uint8_t)JK_TR_N - 3u]));
-
-    if (s_jk_pkj <= (JK_J * 0.5f))
-    {
-        printf("[JKPK] 判读：|j*| 峰不到 J 的一半 -> 限幅器全程透明，cN/cP 本来就该没差别\r\n");
-    }
-    else if ((s_jk_pkj * t3) < 1.0f)
-    {
-        printf("[JKPK] 判读：三阶差分 < 1 count -> 是物理运动本身超界，真实的接触颤振\r\n");
-    }
-    else
-    {
-        printf("[JKPK] 判读：三阶差分 >= 1 count，而 1.9 Hz / 1800 counts 的正弦只要 0.024 counts\r\n");
-        printf("[JKPK]       -> j* 被环路里的阶跃污染了，看 err_tau 那一列在哪一拍跳\r\n");
-    }
-}
-
-#endif   /* APP_JOINT_JERKLIM != 0 */
 
 /* ---------------------------------------------------------------------
  *  500 Hz：导纳递推（TIM3 每 1 ms 进来，第 2 次做一次）
@@ -892,14 +597,6 @@ static void Adm_Solve100(void)
          * "钉死看驱动器报不报错"这条自检就废了。KEY1 那边也拦了一道。 */
         s_fc_delta_pos  = 0.0f;
         s_fc_delta_prev = 0.0f;
-#if (APP_JOINT_JERKLIM != 0u)
-        /* 式(28) 的状态是上三拍的 q-pd，初值取当前 d，不能写 0：
-         * 写 0 等于宣称"前三拍指令都停在 pos_ref"，第一拍就成了一次阶跃。
-         * 这里 d 刚被清 0，数值上仍是 0，写法上保证三点与积分器同源。 */
-        s_jk_d1 = s_fc_delta_pos;
-        s_jk_d2 = s_fc_delta_pos;
-        s_jk_d3 = s_fc_delta_pos;
-#endif
         s_fc_tau_meas  = 0.0f;
         delta_vel      = 0.0f;
         delta_pos      = 0.0f;
@@ -913,9 +610,7 @@ static void Adm_Solve100(void)
 #if (FC_RAMP_EN != 0u)
         float pd_step;      /* 本拍 pos_ref 的增量 [counts]，导纳递推要用 */
 #endif
-#if (APP_JOINT_JERKLIM == 0u)
         float jump;         /* 本拍指令变化量，限斜率用 [counts] */
-#endif
 
         /* tau_ext 是外界施加在关节上的力矩。臂往 +dir 顶挡块时，挡块反推回来
          * 方向相反，tau_ext 和臂出力符号相反。力控要控的是臂出了多大力，先翻回来：
@@ -1028,14 +723,6 @@ static void Adm_Solve100(void)
         /* 递推已经用完 d1/d2，先把历史滚动一格；s_fc_delta_pos 在下面才更新 */
         s_fc_delta_prev = s_fc_delta_pos;
 
-#if (APP_JOINT_JERKLIM != 0u)
-        /* ---- 论文式 (28)：积分结果先当"想去的地方"，再被 jerk 投影拦一道 ----
-         * 没咬住时和上一行完全等价（q_k = q*_k），咬住时 q 走在投影边界上。
-         * 这一道管的是指令平滑度，不是力的大小，力环增益一点没变。 */
-        s_jk_ebuf = err_tau;      /* 诊断：err_tau 的阶跃就是 j* 的炸药 */
-        delta_next = Adm_JerkLimit(delta_next);
-        s_fc_delta_pos = delta_next;
-#else
         /* ---- 限斜率：F_cmd 换挡、二阶递推都不能变成单拍大跳 ----
          * PP 模式每拍给一个绝对目标点，跳太远驱动器要重新规划，实测会顶出
          * 超调（原设计上限 26 counts，这里取 24 留 8% 余量）。 */
@@ -1044,7 +731,6 @@ static void Adm_Solve100(void)
         if (jump < -FC_DELTA_STEP) delta_next = s_fc_delta_pos - FC_DELTA_STEP;
 
         s_fc_delta_pos = delta_next;
-#endif
 
         delta_vel = 0.0f;
         delta_pos = delta_next;
@@ -1072,16 +758,6 @@ static void Adm_Solve100(void)
      * 正常拍 delta_pos 就等于 s_fc_delta_pos，这一步是幂等的。 */
     if (s_adm_hold == 0u)
     {
-#if (APP_JOINT_JERKLIM != 0u)
-        /* 软限位钳了 pos_cmd 之后，限幅器的三个历史点也得跟着落回同一点，
-         * 否则下一拍拿钳位前的旧值算 v/a/j，会立刻顶出一个反向大 jerk。 */
-        if (s_jk_d1 != delta_pos)
-        {
-            s_jk_d1 = delta_pos;
-            s_jk_d2 = delta_pos;
-            s_jk_d3 = delta_pos;
-        }
-#endif
         s_fc_delta_pos = delta_pos;
     }
 
@@ -1497,7 +1173,7 @@ static void Adm_Lat_Task(void)
  *  四之五、扫频测试（APP_JOINT_SWEEP = 1，通道由 SWEEP_CH_PT 选）
  *
  *  不走力环递推。启动流程跑完（使能 / 模式 / TPDO + RPDO 通）后，按频点表
- *  开正弦，绕过 Kp=60、导纳递推、jerk 限幅和软限位：
+ *  开正弦，绕过 Kp=60、导纳递推、限斜率和软限位：
  *    SWEEP_CH_PT = 0（PV）：s_pvfc_vel -> RPDO 0x60FF 速度指令
  *        输入 0x60FF 速度指令 -> 输出 0x6064 位置、0x6078 电流
  *    SWEEP_CH_PT = 1（PT）：s_sw_tau -> RPDO 0x6071 力矩指令（模式 4）
@@ -2104,12 +1780,12 @@ static void App_Joint_Adm_Step(void)
 #elif (APP_JOINT_SWEEP != 0u)
 #if (SWEEP_CH_PT != 0u)
         printf("\r\n[SWEEP] ===== 扫频测试启动（PT 力矩通道：0x6071 正弦 -> 0x6078 电流 / 0x6064 位置）=====\r\n");
-        printf("[SWEEP] 力矩指令直接进 0x6071（模式 4，绕过速度环），不走 Kp / 导纳 / jerk；幅值 %.0f permil（约 %.2f N.m），位置限值 %ld counts，电流限值 %d permil\r\n",
+        printf("[SWEEP] 力矩指令直接进 0x6071（模式 4，绕过速度环），不走 Kp / 导纳 / 限斜率；幅值 %.0f permil（约 %.2f N.m），位置限值 %ld counts，电流限值 %d permil\r\n",
                (double)s_sw_a[0], (double)(s_sw_a[0] / 32.1f),
                (long)DEG_TO_COUNT(5.0f), (int)SWEEP_CUR_MAX);
 #else
         printf("\r\n[SWEEP] ===== 扫频测试启动（PV 速度通道：0x60FF 正弦 -> 0x6064 / 0x6078）=====\r\n");
-        printf("[SWEEP] 速度指令直接进 0x60FF，不走 Kp / 导纳 / jerk；位置限值 = 每点 2*位移幅+5 deg，电流限值 %d permil\r\n",
+        printf("[SWEEP] 速度指令直接进 0x60FF，不走 Kp / 导纳 / 限斜率；位置限值 = 每点 2*位移幅+5 deg，电流限值 %d permil\r\n",
                (int)SWEEP_CUR_MAX);
 #endif
 #else
@@ -2131,13 +1807,8 @@ static void App_Joint_Adm_Step(void)
 #endif
         printf("[ADM] 力矩符号 %.0f  软限位 ±%.0f deg (%ld counts)\r\n",
                (double)ADM_TAU_SIGN, (double)ADM_LIMIT_DEG, (long)ADM_LIMIT_CNT);
-#if (APP_JOINT_JERKLIM != 0u)
-        printf("[ADM] 单拍跳变 <= %.0f counts（jerk 限幅速度上限 JK_V*DT）\r\n",
-               (double)(JK_V * ADM_DT));
-#else
         printf("[ADM] 单拍跳变 <= %.0f counts\r\n",
                (double)FC_DELTA_STEP);
-#endif
 #endif
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
          * 否则传感器晚到几十 ms 就直接判死。这里最多等 500 ms。 */
@@ -2565,34 +2236,6 @@ static void App_Joint_Adm_Step(void)
         s_fc_delta_pos  = 0.0f;
         s_fc_delta_prev = 0.0f;
         s_fc_tau_meas = 0.0f;
-#if (APP_JOINT_JERKLIM != 0u)
-        /* 同 hold 分支：三点取当前 d（此刻刚清 0），保证与积分器同源。 */
-        s_jk_d1 = s_fc_delta_pos;
-        s_jk_d2 = s_fc_delta_pos;
-        s_jk_d3 = s_fc_delta_pos;
-        s_jk_j  = 0.0f;
-        s_jk_a  = 0.0f;
-        s_jk_v  = 0.0f;
-        s_jk_jpk = 0.0f;
-        s_jk_apk = 0.0f;
-        s_jk_spk   = 0.0f;
-        s_jk_himin = 0.0f;
-        s_jk_lomax = 0.0f;
-        s_jk_band  = -1.0f;
-        s_jk_thi   = 0.0f;
-        s_jk_tlo   = 0.0f;
-        s_jk_hi  = 0u;
-        s_jk_lo  = 0u;
-        s_jk_tr_w = 0u;
-        s_jk_tr_n = 0u;
-        s_jk_ebuf = 0.0f;
-        s_jk_pkj  = 0.0f;
-        s_jk_pkd  = 0.0f;
-        s_jk_pka  = 0.0f;
-        s_jk_pke  = 0.0f;
-        s_jk_pkt  = 0u;
-        s_jk_pkf  = 0u;
-#endif
         s_cap_n  = 0u;
         s_cap_w  = 0u;
         s_fc_log_n    = 0u;
@@ -2692,14 +2335,6 @@ static void App_Joint_Adm_Step(void)
                    (double)(FC_K_STIFF * 83447.0f));
         else
             printf("[ADM] [ OK ] 力环已启动（K=0）。KEY1 加力/减力，KEY0 停机\r\n");
-#if (APP_JOINT_JERKLIM != 0u)
-#if (APP_JOINT_JERKLIM == 1)
-        printf("[ADM] jerk 限幅 = cP（论文式 28，上限随加速度滑动）J=%.0f Jy=%.0f Js=%.0f H=%.0f P=%.3f\r\n",
-               (double)JK_J, (double)JK_JY, (double)JK_JS, (double)JK_H, (double)JK_P);
-#else
-        printf("[ADM] jerk 限幅 = cN（固定 [-J,J]，论文里的对照组）J=%.0f\r\n", (double)JK_J);
-#endif
-#endif
         printf("[ADM]   运行期每秒一行摘要；完整波形停机回放（%u ms 一行，最多 %u 行）\r\n",
                (unsigned)(2u * (uint16_t)FC_LOG_DIV), (unsigned)FC_LOG_N);
         printf("[ADM]   回放列：t_ms | F_mNm | err | fdb | travel | vel\r\n");
@@ -2951,17 +2586,9 @@ void App_Joint_Adm_Stop(void)
                (unsigned long)s_adm_beat, (unsigned)(ADM_ISR_HZ / ADM_SUB),
                (unsigned long)s_adm_pp_ok, (unsigned long)s_adm_pp_bad);
 #endif
-        /* 单拍跳变上限：JERKLIM=0 时是 FC_DELTA_STEP = 24 counts（限斜率那一段）；
-         * JERKLIM!=0 时那一段整个被 #if 排掉了，真正生效的是 jerk 限幅器里的
-         * 速度上限 JK_V*DT = 250 counts。旧版无条件打 26，实测 162 看着像"超限 6 倍"，
-         * 其实一直合法，白白让人去查一个不存在的故障。 */
-#if (APP_JOINT_JERKLIM != 0u)
-        printf("[ADM] 单拍位置指令跳变峰值 = %ld counts（当前上限 JK_V*DT = %ld）\r\n",
-               (long)s_adm_jump_pk, (long)(int32_t)(JK_V * ADM_DT));
-#else
+        /* 单拍跳变上限 = FC_DELTA_STEP = 24 counts（限斜率那一段）。 */
         printf("[ADM] 单拍位置指令跳变峰值 = %ld counts（当前上限 FC_DELTA_STEP = %ld）\r\n",
                (long)s_adm_jump_pk, (long)(int32_t)FC_DELTA_STEP);
-#endif
         printf("[ADM] |指令-反馈| 峰值 = %ld counts (%.1f deg)，出现在速度 %+ld counts/s 时\r\n",
                (long)s_adm_err_pk, (double)COUNT_TO_DEG(s_adm_err_pk), (long)s_adm_vel_at_pk);
         printf("[ADM] 净漂移 %+ld counts (%.3f deg)\r\n",
