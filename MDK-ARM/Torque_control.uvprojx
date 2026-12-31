@@ -413,6 +413,16 @@
               <FileType>5</FileType>
               <FilePath>..\Drivers\APP\app_joint.h</FilePath>
             </File>
+            <File>
+              <FileName>app_jerk.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Drivers\APP\app_jerk.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_jerk.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Drivers\APP\app_jerk.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
