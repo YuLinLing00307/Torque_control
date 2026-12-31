@@ -168,6 +168,18 @@ static void Adm_PollTpdo(void)
  *  500 Hz：控制递推（TIM3 每 1 ms 进来，第 2 次做一次）
  *  只算"这一拍应该发多少速度"，不碰 CAN、不碰 SDO。
  * ------------------------------------------------------------------- */
+/* 相对启动锚点的位置 [counts]，折回 [-半圈, +半圈)。
+ * pos_fdb - home 直接相减，万一编码器过零会跳一整圈，限位就会单边失效；
+ * 回放、摘要、限位、净漂移全走这个函数。 */
+static int32_t Adm_PosRel(int32_t pos)
+{
+    int32_t d = pos - s_adm_pos_home;
+
+    if (d >  ADM_HALF_REV_CNT) d -= ADM_POS_PER_REV_CNT;
+    if (d < -ADM_HALF_REV_CNT) d += ADM_POS_PER_REV_CNT;
+    return d;
+}
+
 /* 写一行波形（ISR 里调用，只做赋值和整数转换，不碰 printf） */
 static void Adm_SfcLog(float f, float vel)
 {
@@ -181,7 +193,7 @@ static void Adm_SfcLog(float f, float vel)
     s_sfc_log[idx].raw_mNm = (int16_t)((torque_raw * ADM_TAU_SIGN) * 1000.0f);
     s_sfc_log[idx].f_mNm   = (int16_t)(f * 1000.0f);
     s_sfc_log[idx].vel4  = (int16_t)(vel / 4.0f);
-    s_sfc_log[idx].pos4  = (int16_t)((s_adm_pos_fdb - s_adm_pos_home) / 4);
+    s_sfc_log[idx].pos4  = (int16_t)(Adm_PosRel(s_adm_pos_fdb) / 4);
     s_sfc_log[idx].cur   = Dev_Joint_TpdoGetCur();
     s_sfc_log_w = (uint16_t)((idx + 1u) % (uint16_t)SFC_LOG_N);
     if (s_sfc_log_n < (uint16_t)SFC_LOG_N) s_sfc_log_n++;
@@ -193,6 +205,7 @@ static void Adm_Solve100(void)
     int32_t pos_err;
     float   tau_ext;
     float   vel_cmd;
+    float   back;
 
     s_adm_beat++;
 
@@ -208,14 +221,24 @@ static void Adm_Solve100(void)
     /* SFC 式(20)：输入 tau_ext [N.m]，输出 vel_cmd [counts/s] */
     vel_cmd = App_Sfc_Step(tau_ext, ADM_DT);
 
-    /* 软限位：越过 ±ADM_POS_LIMIT_DEG 后不再往外发速度，允许往回走（只限位，不停机）。
-     * 钳位时顺手把 SFC 内部速度状态清 0：不清的话状态里还存着越界方向的
-     * 速度，位置一回到界线内，下一拍立刻又冲出去，会在限位点来回撞。 */
-    pos_err = s_adm_pos_fdb - s_adm_pos_home;
-    if (((pos_err >  ADM_POS_LIMIT_CNT) && (vel_cmd > 0.0f)) ||
-        ((pos_err < -ADM_POS_LIMIT_CNT) && (vel_cmd < 0.0f)))
+    /* 软限位：对称 P 墙，越过 ±ADM_POS_LIMIT_DEG 后只许往回走，不停机。
+     * 越界 over 越多，往回速度越大（ADM_POS_WALL_KP counts/s 每 count，封顶
+     * PVFC_VEL_MAX）；向外指令一律压到墙内，手拉回或墙自带的回拉不受限。
+     * 不看 vel_cmd 的符号，两侧同一套算法，不会只限一边。
+     * 越界期间清 SFC 内部速度状态，免得下一拍带着越界速度又冲出去。 */
+    pos_err = Adm_PosRel(s_adm_pos_fdb);
+    if (pos_err > ADM_POS_LIMIT_CNT)
     {
-        vel_cmd = 0.0f;
+        back = -ADM_POS_WALL_KP * (float)(pos_err - ADM_POS_LIMIT_CNT);
+        if (back < -PVFC_VEL_MAX) back = -PVFC_VEL_MAX;
+        if (vel_cmd > back) vel_cmd = back;
+        App_Sfc_Reset();
+    }
+    else if (pos_err < -ADM_POS_LIMIT_CNT)
+    {
+        back = ADM_POS_WALL_KP * (float)(-ADM_POS_LIMIT_CNT - pos_err);
+        if (back > PVFC_VEL_MAX) back = PVFC_VEL_MAX;
+        if (vel_cmd < back) vel_cmd = back;
         App_Sfc_Reset();
     }
 
@@ -294,7 +317,7 @@ static void App_Joint_Adm_Step(void)
                (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
         printf("[ADM] 打印口径：raw=补偿前且滤波前(torque_raw)*SIGN，grav=重力模型*SIGN，f=raw-grav=SFC 输入；SIGN=%+.0f\r\n",
                (double)ADM_TAU_SIGN);
-        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts)，只挡向外速度、不停机\r\n",
+        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts) P 墙，越界只许往回、不停机\r\n",
                (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
                (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
@@ -742,8 +765,8 @@ void App_Joint_Adm_Stop(void)
                (long)(int32_t)s_pvfc_vel_pk,
                (double)COUNT_TO_DEG((int32_t)s_pvfc_vel_pk), (double)PVFC_VEL_MAX);
         printf("[ADM] 净漂移 %+ld counts (%.3f deg)，运行 %.1f s\r\n",
-               (long)(s_adm_pos_fdb - s_adm_pos_home),
-               (double)COUNT_TO_DEG(s_adm_pos_fdb - s_adm_pos_home),
+               (long)Adm_PosRel(s_adm_pos_fdb),
+               (double)COUNT_TO_DEG(Adm_PosRel(s_adm_pos_fdb)),
                (double)((float)(uwTick - s_adm_run_t0) / 1000.0f));
         App_NJ70_ComReport();   /* RS485 通信健康度：坏帧率 */
     }
@@ -872,7 +895,7 @@ void App_Joint_Adm_Task(void)
     /* ---- 5. 运行摘要：每秒一行 ---- */
     if ((uwTick - s_adm_live_t) >= ADM_LIVE_MS)
     {
-        int32_t dp = s_adm_pos_fdb - s_adm_pos_home;
+        int32_t dp = Adm_PosRel(s_adm_pos_fdb);
 
         s_adm_live_t = uwTick;
         printf("[SFC] %5.1fs  raw %+6.3f  grav %+6.3f  f %+6.3f  vel %7ld  pos %7ld (%+6.2f deg)  I %4d  ok %lu\r\n",

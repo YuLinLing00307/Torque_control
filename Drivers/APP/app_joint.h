@@ -69,6 +69,13 @@
 #define ADM_POS_LIMIT_DEG   (45.0f)
 #define ADM_POS_LIMIT_CNT   ((int32_t)(ADM_POS_LIMIT_DEG * POS_PER_REV / 360.0f))
 
+/* 软限位 P 墙：越界 1 count 给出多少往回速度 [counts/s]，封顶 PVFC_VEL_MAX。
+ * 40 counts/s/count -> 越 0.5 deg(728 counts) 往回 29120 counts/s。 */
+#define ADM_POS_WALL_KP     (40.0f)
+/* 相对锚点位置的折返量：单圈编码器过零时 pos 跳一整圈，折到 [-半圈, +半圈) */
+#define ADM_POS_PER_REV_CNT ((int32_t)(POS_PER_REV))
+#define ADM_HALF_REV_CNT    ((int32_t)(POS_PER_REV * 0.5f))
+
 #define ADM_POS_AGE_STOP    (200u)                  /* TPDO 200 ms 不来帧 -> 停机 */
 
 /* 0x6072 最大力矩 [permil 额定]。出厂 2，不写电机不出力 */
