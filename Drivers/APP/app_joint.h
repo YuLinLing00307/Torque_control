@@ -41,6 +41,9 @@
 /* 主循环看门狗/查询节拍 [ms] */
 #define ADM_MON_MS          (40u)
 
+/* 运行期摘要打印周期 [ms]：每 1 s 一行 [SFC] */
+#define ADM_LIVE_MS         (1000u)
+
 /* 0x6081 轮廓速度，PV 模式保留写入 */
 #define ADM_PROF_VEL        (45000L)
 

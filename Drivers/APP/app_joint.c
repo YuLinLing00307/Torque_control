@@ -66,6 +66,27 @@ static uint8_t  s_adm_tau_cnt  = 0u;              /* 外力矩连续超限计数 */
 static uint8_t  s_adm_err_cnt  = 0u;              /* 位置偏差连续超限计数 */
 static uint8_t  s_adm_mode_old = 8u;
 static uint32_t s_adm_drv_err  = 0u;              /* 0x603F */
+static uint32_t s_adm_live_t   = 0u;              /* 上次打 [SFC] 摘要的时刻 */
+
+/* ---- 波形记录（ISR 每 2 拍写一行，主循环停机一次吐出）----
+ * 2000 行 x 4 ms = 8 s 窗口；10 B/行 -> 20 KB RAM。 */
+#define SFC_LOG_N         (2000u)
+#define SFC_LOG_EVERY     (2u)
+
+typedef struct
+{
+    uint16_t t_ms;      /* 相对启动 [ms] */
+    int16_t  f_mNm;     /* SFC 输入 tau_ext [mN.m]（扣死区之前） */
+    int16_t  vel4;      /* 速度指令 /4 [counts/s] */
+    int16_t  pos4;      /* (pos_fdb - 启动锚点) /4 [counts] */
+    int16_t  cur;       /* 0x6078 实际力矩 [permil 额定] */
+} sfc_log_row_t;
+
+static sfc_log_row_t s_sfc_log[SFC_LOG_N];
+static uint16_t s_sfc_log_n   = 0u;               /* 已写行数 */
+static uint16_t s_sfc_log_w   = 0u;               /* 下一个写位置 */
+static uint16_t s_sfc_log_div = 0u;               /* 分频计数 */
+static uint16_t s_sfc_log_t   = 0u;               /* 记录用毫秒计数 */
 
 /* =====================================================================
  *  一、SDO 薄封装（阻塞，只在主循环里用）
@@ -147,6 +168,25 @@ static void Adm_PollTpdo(void)
  *  500 Hz：控制递推（TIM3 每 1 ms 进来，第 2 次做一次）
  *  只算"这一拍应该发多少速度"，不碰 CAN、不碰 SDO。
  * ------------------------------------------------------------------- */
+/* 写一行波形（ISR 里调用，只做赋值和整数转换，不碰 printf） */
+static void Adm_SfcLog(float f, float vel)
+{
+    uint16_t idx;
+
+    if (++s_sfc_log_div < (uint16_t)SFC_LOG_EVERY) return;
+    s_sfc_log_div = 0u;
+
+    idx = s_sfc_log_w;
+    s_sfc_log[idx].t_ms  = s_sfc_log_t;
+    s_sfc_log[idx].f_mNm = (int16_t)(f * 1000.0f);
+    s_sfc_log[idx].vel4  = (int16_t)(vel / 4.0f);
+    s_sfc_log[idx].pos4  = (int16_t)((s_adm_pos_fdb - s_adm_pos_home) / 4);
+    s_sfc_log[idx].cur   = Dev_Joint_TpdoGetCur();
+    s_sfc_log_w = (uint16_t)((idx + 1u) % (uint16_t)SFC_LOG_N);
+    if (s_sfc_log_n < (uint16_t)SFC_LOG_N) s_sfc_log_n++;
+    s_sfc_log_t = (uint16_t)(s_sfc_log_t + 2u * (uint16_t)SFC_LOG_EVERY);
+}
+
 static void Adm_Solve100(void)
 {
     int32_t pos_err;
@@ -179,6 +219,8 @@ static void Adm_Solve100(void)
     s_pvfc_vel = vel_cmd;
     if (vel_cmd < 0.0f) { if (-vel_cmd > s_pvfc_vel_pk) s_pvfc_vel_pk = -vel_cmd; }
     else                { if ( vel_cmd > s_pvfc_vel_pk) s_pvfc_vel_pk =  vel_cmd; }
+
+    Adm_SfcLog(tau_ext, vel_cmd);
 }
 
 /* ---------------------------------------------------------------------
@@ -239,8 +281,11 @@ static void App_Joint_Adm_Step(void)
         printf("\r\n[ADM] ===== 启动（PV 速度模式 · %u Hz 递推）=====\r\n",
                (unsigned)(ADM_ISR_HZ / ADM_SUB));
         printf("[ADM] 速度上限 +/-%.0f counts/s\r\n", (double)PVFC_VEL_MAX);
-        printf("[ADM] SFC n=%.1f m=%.2f mu=%.1f g=%.3f  力输入=torque_raw(未滤波)\r\n",
+        printf("[ADM] %s n=%.1f m=%.2f mu=%.1f g=%.3f  力输入=torque_raw(未滤波)\r\n",
+               (SFC_LINEAR != 0) ? "L-AC(线性)" : "SFC",
                (double)SFC_N, (double)SFC_M, (double)SFC_MU, (double)SFC_G);
+        printf("[ADM] 输入死区 %.3f N.m + 零速吸住 %.3f rad/s；运行期每秒一行 [SFC]，停机回放 %u 行(4 ms/行)\r\n",
+               (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
         printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms)，位置保护 +/-%.0f deg (%ld counts) x 3 拍(120 ms)\r\n",
                (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
                (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
@@ -484,8 +529,14 @@ static void App_Joint_Adm_Step(void)
         s_adm_pos_t     = uwTick;
         s_adm_mon_t     = uwTick;
         s_adm_run_t0    = uwTick;
+        s_adm_live_t    = uwTick;
         s_adm_tpdo_lc   = Dev_Joint_TpdoPosCount();
         s_adm_pos_home  = s_adm_pos_ref;      /* 限位绝对基准，之后不再动 */
+
+        s_sfc_log_n     = 0u;                 /* 波形缓存从零开始 */
+        s_sfc_log_w     = 0u;
+        s_sfc_log_div   = 0u;
+        s_sfc_log_t     = 0u;
 
         s_pvfc_vel     = 0.0f;
         s_pvfc_vel_pk  = 0.0f;
@@ -520,6 +571,49 @@ static void App_Joint_Adm_Step(void)
 /* =====================================================================
  *  六、对外接口与停机
  * ===================================================================== */
+
+/* 停机后把波形缓存一次吐出来（主循环上下文，ISR 已停） */
+static void Adm_SfcDump(void)
+{
+    uint16_t i, n = s_sfc_log_n, start;
+    uint32_t tadd = 0u, tprev = 0u, tabs, t0 = 0u;
+
+    if (n == 0u)
+    {
+        printf("[SFC] 波形缓存是空的（没进 RUN？）\r\n");
+        return;
+    }
+
+    start = (s_sfc_log_n < (uint16_t)SFC_LOG_N) ? 0u : s_sfc_log_w;
+    printf("\r\n[SFC] ---- 波形回放 %u 行，4 ms 一行 ----\r\n", (unsigned)n);
+    printf("[SFC]   t_ms       f      vel      pos    I\r\n");
+
+    for (i = 0u; i < n; i++)
+    {
+        uint16_t idx = (uint16_t)(((uint32_t)start + (uint32_t)i) % (uint32_t)SFC_LOG_N);
+
+        tabs = (uint32_t)s_sfc_log[idx].t_ms + tadd;
+        if ((i > 0u) && (tabs < tprev))        /* uint16 回绕（运行超过 65 s） */
+        {
+            tadd += 65536u;
+            tabs += 65536u;
+        }
+        if (i == 0u) t0 = tabs;
+        tprev = tabs;
+
+        printf("[SFC] %6lu %+7.3f %8d %8d %4d\r\n",
+               (unsigned long)(tabs - t0),
+               (double)((float)s_sfc_log[idx].f_mNm / 1000.0f),
+               (int)((int16_t)s_sfc_log[idx].vel4 * 4),
+               (int)((int16_t)s_sfc_log[idx].pos4 * 4),
+               (int)s_sfc_log[idx].cur);
+    }
+
+    s_sfc_log_n   = 0u;
+    s_sfc_log_w   = 0u;
+    s_sfc_log_div = 0u;
+    s_sfc_log_t   = 0u;
+}
 
 void App_Joint_Adm_Start(void)
 {
@@ -645,6 +739,11 @@ void App_Joint_Adm_Stop(void)
                (double)COUNT_TO_DEG(s_adm_pos_fdb - s_adm_pos_home),
                (double)((float)(uwTick - s_adm_run_t0) / 1000.0f));
         App_NJ70_ComReport();   /* RS485 通信健康度：坏帧率 */
+    }
+
+    if (was_run != 0u)
+    {
+        Adm_SfcDump();          /* 放在摘要之后，先看结论再等波形 */
     }
 
     (void)Dev_Joint_SdoPoll(&v);
@@ -779,6 +878,19 @@ void App_Joint_Adm_Task(void)
     else
     {
         s_adm_err_cnt = 0u;
+    }
+
+    /* ---- 5. 运行摘要：每秒一行 ---- */
+    if ((uwTick - s_adm_live_t) >= ADM_LIVE_MS)
+    {
+        int32_t dp = s_adm_pos_fdb - s_adm_pos_home;
+
+        s_adm_live_t = uwTick;
+        printf("[SFC] %5.1fs  f %+6.3f  vel %7ld  pos %7ld (%+6.2f deg)  I %4d  ok %lu\r\n",
+               (double)((float)(uwTick - s_adm_run_t0) / 1000.0f),
+               (double)((torque_raw - s_adm_tau_grav) * ADM_TAU_SIGN),
+               (long)(int32_t)s_pvfc_vel, (long)dp, (double)COUNT_TO_DEG(dp),
+               (int)Dev_Joint_TpdoGetCur(), (unsigned long)s_pvfc_txok);
     }
 }
 

@@ -18,6 +18,14 @@ float App_Sfc_Step(float f_nm, float dt_s)
     float v = s_sfc_v;
     float damp;
     float acc;
+    uint8_t dead = 0u;
+
+    /* 工程补充 1：输入死区。|f| < DZ 当 0，其余先减 DZ。
+     * 不挡重力残差（实测 2.3 mN.m）的话，立方根本地斜率把 1 mN.m 放大成
+     * 约 2750 counts/s，手不碰也会以 1.5 deg/s 慢慢爬。 */
+    if (f_nm > SFC_F_DZ)       { f_nm -= SFC_F_DZ; }
+    else if (f_nm < -SFC_F_DZ) { f_nm += SFC_F_DZ; }
+    else                       { f_nm = 0.0f; dead = 1u; }
 
 #if (SFC_FAST_N3 != 0)
     damp = SFC_MU * v * v * v;                  /* n=3: |v|^(n-1)·v = |v|2·v = v3（带符号） */
@@ -29,6 +37,13 @@ float App_Sfc_Step(float f_nm, float dt_s)
 
     /* 浮点兜底：状态异常（NaN/Inf/巨大）就清零，避免把坏值发给驱动器 */
     if (!(v > -1.0e3f) || !(v < 1.0e3f))
+    {
+        v = 0.0f;
+    }
+
+    /* 工程补充 2：零速吸住。f 已被死区清零、v 又很小（mu*v^3 几乎没阻尼）时
+     * 直接把 v 清 0，否则松手后要拖几秒才停。 */
+    if ((dead != 0u) && (fabsf(v) < SFC_V_ZERO))
     {
         v = 0.0f;
     }
