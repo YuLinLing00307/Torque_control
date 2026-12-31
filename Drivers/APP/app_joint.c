@@ -68,14 +68,15 @@ static uint32_t s_adm_drv_err  = 0u;              /* 0x603F */
 static uint32_t s_adm_live_t   = 0u;              /* 上次打 [SFC] 摘要的时刻 */
 
 /* ---- 波形记录（ISR 每 2 拍写一行，主循环停机一次吐出）----
- * 2000 行 x 4 ms = 8 s 窗口；10 B/行 -> 20 KB RAM。 */
+ * 2000 行 x 4 ms = 8 s 窗口；12 B/行 -> 24 KB RAM。 */
 #define SFC_LOG_N         (2000u)
 #define SFC_LOG_EVERY     (2u)
 
 typedef struct
 {
     uint16_t t_ms;      /* 相对启动 [ms] */
-    int16_t  f_mNm;     /* SFC 输入 tau_ext [mN.m]（扣死区之前） */
+    int16_t  raw_mNm;   /* 补偿前且滤波前 torque_raw*SIGN [mN.m] */
+    int16_t  f_mNm;     /* SFC 输入 tau_ext = raw - 重力 [mN.m]（扣死区之前） */
     int16_t  vel4;      /* 速度指令 /4 [counts/s] */
     int16_t  pos4;      /* (pos_fdb - 启动锚点) /4 [counts] */
     int16_t  cur;       /* 0x6078 实际力矩 [permil 额定] */
@@ -176,8 +177,9 @@ static void Adm_SfcLog(float f, float vel)
     s_sfc_log_div = 0u;
 
     idx = s_sfc_log_w;
-    s_sfc_log[idx].t_ms  = s_sfc_log_t;
-    s_sfc_log[idx].f_mNm = (int16_t)(f * 1000.0f);
+    s_sfc_log[idx].t_ms    = s_sfc_log_t;
+    s_sfc_log[idx].raw_mNm = (int16_t)((torque_raw * ADM_TAU_SIGN) * 1000.0f);
+    s_sfc_log[idx].f_mNm   = (int16_t)(f * 1000.0f);
     s_sfc_log[idx].vel4  = (int16_t)(vel / 4.0f);
     s_sfc_log[idx].pos4  = (int16_t)((s_adm_pos_fdb - s_adm_pos_home) / 4);
     s_sfc_log[idx].cur   = Dev_Joint_TpdoGetCur();
@@ -290,6 +292,8 @@ static void App_Joint_Adm_Step(void)
                (double)SFC_N, (double)SFC_M, (double)SFC_MU, (double)SFC_G);
         printf("[ADM] 输入死区 %.3f N.m + 零速吸住 %.3f rad/s；运行期每秒一行 [SFC]，停机回放 %u 行(4 ms/行)\r\n",
                (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
+        printf("[ADM] 打印口径：raw=补偿前且滤波前(torque_raw)*SIGN，grav=重力模型*SIGN，f=raw-grav=SFC 输入；SIGN=%+.0f\r\n",
+               (double)ADM_TAU_SIGN);
         printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts)，只挡向外速度、不停机\r\n",
                (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
                (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
@@ -589,7 +593,7 @@ static void Adm_SfcDump(void)
 
     start = (s_sfc_log_n < (uint16_t)SFC_LOG_N) ? 0u : s_sfc_log_w;
     printf("\r\n[SFC] ---- 波形回放 %u 行，4 ms 一行 ----\r\n", (unsigned)n);
-    printf("[SFC]   t_ms       f      vel      pos    I\r\n");
+    printf("[SFC]   t_ms     raw       f      vel      pos    I\r\n");
 
     for (i = 0u; i < n; i++)
     {
@@ -604,8 +608,9 @@ static void Adm_SfcDump(void)
         if (i == 0u) t0 = tabs;
         tprev = tabs;
 
-        printf("[SFC] %6lu %+7.3f %8d %8d %4d\r\n",
+        printf("[SFC] %6lu %+7.3f %+7.3f %8d %8d %4d\r\n",
                (unsigned long)(tabs - t0),
+               (double)((float)s_sfc_log[idx].raw_mNm / 1000.0f),
                (double)((float)s_sfc_log[idx].f_mNm / 1000.0f),
                (int)((int16_t)s_sfc_log[idx].vel4 * 4),
                (int)((int16_t)s_sfc_log[idx].pos4 * 4),
@@ -870,8 +875,10 @@ void App_Joint_Adm_Task(void)
         int32_t dp = s_adm_pos_fdb - s_adm_pos_home;
 
         s_adm_live_t = uwTick;
-        printf("[SFC] %5.1fs  f %+6.3f  vel %7ld  pos %7ld (%+6.2f deg)  I %4d  ok %lu\r\n",
+        printf("[SFC] %5.1fs  raw %+6.3f  grav %+6.3f  f %+6.3f  vel %7ld  pos %7ld (%+6.2f deg)  I %4d  ok %lu\r\n",
                (double)((float)(uwTick - s_adm_run_t0) / 1000.0f),
+               (double)(torque_raw * ADM_TAU_SIGN),
+               (double)(s_adm_tau_grav * ADM_TAU_SIGN),
                (double)((torque_raw - s_adm_tau_grav) * ADM_TAU_SIGN),
                (long)(int32_t)s_pvfc_vel, (long)dp, (double)COUNT_TO_DEG(dp),
                (int)Dev_Joint_TpdoGetCur(), (unsigned long)s_pvfc_txok);
