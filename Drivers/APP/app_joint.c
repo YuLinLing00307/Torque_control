@@ -205,7 +205,6 @@ static void Adm_Solve100(void)
     int32_t pos_err;
     float   tau_ext;
     float   vel_cmd;
-    float   back;
 
     s_adm_beat++;
 
@@ -221,24 +220,14 @@ static void Adm_Solve100(void)
     /* SFC 式(20)：输入 tau_ext [N.m]，输出 vel_cmd [counts/s] */
     vel_cmd = App_Sfc_Step(tau_ext, ADM_DT);
 
-    /* 软限位：对称 P 墙，越过 ±ADM_POS_LIMIT_DEG 后只许往回走，不停机。
-     * 越界 over 越多，往回速度越大（ADM_POS_WALL_KP counts/s 每 count，封顶
-     * PVFC_VEL_MAX）；向外指令一律压到墙内，手拉回或墙自带的回拉不受限。
-     * 不看 vel_cmd 的符号，两侧同一套算法，不会只限一边。
-     * 越界期间清 SFC 内部速度状态，免得下一拍带着越界速度又冲出去。 */
+    /* 软限位：相对启动锚点的对称 ±ADM_POS_LIMIT_DEG（±45°）。
+     * 越界时只把往外的速度指令置 0；反向照常放行（否则手推也回不来，锁死在边界）。
+     * 同时复位 SFC 内部速度，免得状态里还存着越界速度、回到界内又冲出去。不停机。 */
     pos_err = Adm_PosRel(s_adm_pos_fdb);
-    if (pos_err > ADM_POS_LIMIT_CNT)
+    if (((pos_err >  ADM_POS_LIMIT_CNT) && (vel_cmd > 0.0f)) ||
+        ((pos_err < -ADM_POS_LIMIT_CNT) && (vel_cmd < 0.0f)))
     {
-        back = -ADM_POS_WALL_KP * (float)(pos_err - ADM_POS_LIMIT_CNT);
-        if (back < -PVFC_VEL_MAX) back = -PVFC_VEL_MAX;
-        if (vel_cmd > back) vel_cmd = back;
-        App_Sfc_Reset();
-    }
-    else if (pos_err < -ADM_POS_LIMIT_CNT)
-    {
-        back = ADM_POS_WALL_KP * (float)(-ADM_POS_LIMIT_CNT - pos_err);
-        if (back > PVFC_VEL_MAX) back = PVFC_VEL_MAX;
-        if (vel_cmd < back) vel_cmd = back;
+        vel_cmd = 0.0f;
         App_Sfc_Reset();
     }
 
@@ -317,7 +306,7 @@ static void App_Joint_Adm_Step(void)
                (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
         printf("[ADM] 打印口径：raw=补偿前且滤波前(torque_raw)*SIGN，grav=重力模型*SIGN，f=raw-grav=SFC 输入；SIGN=%+.0f\r\n",
                (double)ADM_TAU_SIGN);
-        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts) P 墙，越界只许往回、不停机\r\n",
+        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts，相对启动锚点)，越界只把往外速度清 0、不停机\r\n",
                (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
                (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
