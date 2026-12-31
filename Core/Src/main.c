@@ -127,12 +127,7 @@ int main(void)
 		App_Key_Task();
 		App_NJ70_Task();
 		App_Joint_Task();
-#if (APP_JOINT_HANDPRINT != 0u)
-		App_Joint_HandPrint_Task();  /* 手拨观察：电机不使能，每 100 ms 打绝对位置 + 原始力矩 */
-#else
-		App_Joint_Adm_Task();        /* 导纳环：状态机 + PP 换点 + 发帧（ISR 里只算控制量） */
-#endif
-		// App_Joint_GravScan_Task(); /* PP 8 点扫角，标定重力矩时打开 */
+		App_Joint_Adm_Task();        /* 导纳环：状态机 + 换点 + 发帧（ISR 里只算控制量） */
 #endif
 		
     /* USER CODE END WHILE */

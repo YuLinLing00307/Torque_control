@@ -246,135 +246,6 @@
 #endif
 
 /* =====================================================================
- *  四之二点五、响应延迟测试（APP_JOINT_LAT = 1）
- *
- *  不进力控递推：走完启动流程后直接给 0x60FF 打速度阶跃，看 0x6078 电流
- *  和 0x6064 位置隔多少拍才开始动。测的是"指令发出 -> 驱动器响应"，
- *  不含 NJ70 传感器，也不含导纳。只跟 PVFC = 1 搭配用；测完改回 0。
- * ===================================================================== */
-#ifndef APP_JOINT_LAT
-#define APP_JOINT_LAT       (0u)
-#endif
-
-#if (APP_JOINT_LAT != 0u)
-#define LAT_VEL             (15000.0f)  /* 阶跃速度 counts/s = 10.3 deg/s */
-#define LAT_PROF_ACC        (30000000u) /* 延迟测试专用：0->LAT_VEL 只要 0.5 ms，边沿近似阶跃 */
-#define LAT_ROUNDS          (8u)        /* 正反交替，位置不往一边跑 */
-#define LAT_SETTLE_MS       (1000u)     /* 使能后先静置 1 s 再打阶跃 */
-#define LAT_PRE_MS          (400u)      /* 每轮阶跃前静置，末 40 ms 采电流基线 */
-#define LAT_STEP_MS         (100u)      /* 阶跃保持 100 ms，走 1500 counts = 1.03 deg */
-#define LAT_GAP_MS          (400u)      /* 回 0 后等停稳 */
-#define LAT_RD_MS           (LAT_PRE_MS + LAT_STEP_MS + LAT_GAP_MS)
-#define LAT_BASE_N          (40u)       /* 基线采样拍数 */
-#define LAT_POS_THR         (30)        /* 位置判据 counts；静止噪声 std 6 */
-#define LAT_WIN_POST        (140u)      /* 末轮逐拍打印到注入后多少 ms */
-#endif
-
-#if (APP_JOINT_LAT != 0u) && (APP_JOINT_PVFC == 0u)
-#error "APP_JOINT_LAT 只在 PVFC=1 下编"
-#endif
-
-/* =====================================================================
- *  四之四、扫频测试（APP_JOINT_SWEEP = 1）
- *
- *  两个宏决定开不开、测哪条通道：
- *      APP_JOINT_SWEEP   0 关 / 1 开（测完改回 0u）
- *      SWEEP_CH_PT       0 = PV 速度通道：正弦速度 0x60FF -> 0x6064 / 0x6078
- *                        1 = PT 力矩通道：正弦力矩 0x6071 -> 0x6078 / 0x6064
- *
- *  不进力环：启动流程跑完（使能 / 模式 / TPDO + RPDO 通）后开正弦，
- *  绕过 Kp=60、导纳递推、jerk 限幅和软限位。实现在 app_joint.c 的四之五。
- *
- *  PV：命令写 s_pvfc_vel -> RPDO 0x60FF（驱动器速度环）；位置输出是速度
- *      的积分（纯积分 = -90 deg），电流输出是速度环/摩擦出的力矩。
- *  PT：命令写 s_sw_tau -> RPDO 0x6071（驱动器力矩模式 4，直接进电流环），
- *      绕过速度环；测的是 0x6071 -> 0x6078 电流环的幅相和 0x6064 位置有没有动
- *      （±30 permil 约 ±0.94 N.m，小于减速器静摩擦 3.1~3.2 N.m，臂不应被推动；
- *      NJ70 传感器在减速器后，静摩擦吃掉输出，U 看 0x6078 而不是传感器）。
- * ===================================================================== */
-#ifndef APP_JOINT_SWEEP
-#define APP_JOINT_SWEEP     (1u)        /* 1 = 开（PT 扫频待跑）；测完改回 0u */
-#endif
-#ifndef SWEEP_CH_PT
-#define SWEEP_CH_PT         (1u)        /* 1 = PT 力矩通道 0x6071；0 = PV 速度通道 0x60FF */
-#endif
-
-#if (APP_JOINT_SWEEP != 0u)
-#define SWEEP_WAIT_MS       (1000u)   /* 使能进 RUN 后先停 1 s 再开始 */
-#define SWEEP_REST_MS       (2500u)   /* 每频点前停 2.5 s：消上一档余振 + 主循环趁这段把
-                                       * 上一频点的原始波形 1000 行 RAWCSV 吐完（约 1.4 s） */
-#define SWEEP_CAP_MS        (4000u)   /* 每点采 4 s */
-#define SWEEP_WAIT_N        (SWEEP_WAIT_MS / 2u)
-#define SWEEP_REST_N        (SWEEP_REST_MS / 2u)
-#define SWEEP_CAP_N         (SWEEP_CAP_MS / 2u)
-#define SWEEP_NF            (10u)
-
-/* 原始波形存储：采样窗里每 SWEEP_RAW_DIV 拍存 1 点（500 Hz -> 250 Hz），
- * 4 s 窗 = 1000 点（int32 pos 偏差 + int16 电流 = 6 KB RAM），停机后由
- * Task 在静置段 dump 成 RAWCSV 行，PC 端 plot_sweep.py 画图和复核。 */
-#define SWEEP_RAW_DIV       (2u)
-#define SWEEP_RAW_N         (SWEEP_CAP_N / SWEEP_RAW_DIV)
-
-/* 频点 [Hz]。必须都是 0.25 的整数倍 -> 4 s 窗口正好整数个周期，
- * 正交解调（x 乘 sin / cos 再求和）才不会从相邻频点漏东西进来。 */
-#define SWEEP_FREQ_LIST     { 1.0f, 2.0f, 4.0f, 8.0f, 12.0f, 16.0f, 20.0f, 25.0f, 30.0f, 40.0f }
-
-/* ---- PV 通道：速度振幅峰值 [counts/s]（1 deg/s = 1456.36 counts/s），跟频点表一一对应：
- *   全部频点统一压到 1 Hz 60 deg/s 的峰值角加速度 alpha = 2*pi*f*v = 6.58 rad/s^2，
- *   即 v = 60/f deg/s = 87382/f counts/s。
- *   依据只有 12-19 实测两点（不再用未验证的惯量假设反推）：
- *     1 Hz 60 deg/s（alpha 6.58）：电流基波 195~200 permil，峰 357~382 permil，不越限；
- *     2 Hz 60 deg/s（alpha 13.16）：电流峰 793~838 permil，连续 10 拍 > 700 停机。
- *   2 Hz 原 87382 与 4 Hz 原 30 deg/s 的 alpha 都是 13.16，实测会停，现一起降：
- *     2 Hz 43691（30 deg/s）、4 Hz 21845（15 deg/s）、8 Hz 起按 v = 60/f deg/s 取整。
- *   位移幅值 theta = v/(2*pi*f) = 9.55/f^2 deg：1 Hz 9.55 deg、4 Hz 0.597 (869 counts)、
- *   8 Hz 0.149 (217)、20 Hz 0.024 (35)、40 Hz 0.006 (8.7 counts)。 */
-#define SWEEP_VEL_LIST      { 87382.0f, 43691.0f, 21845.0f, 10923.0f, 7282.0f, 5461.0f, 4369.0f, 3495.0f, 2913.0f, 2185.0f }
-
-/* ---- PT 通道：力矩振幅峰值 [permil 额定]，跟频点表一一对应（SWEEP_CH_PT=1 用）----
- * 全程常数 30 permil：11-14 标定 110 permil = 3.43 N.m -> 32.1 permil/N.m，
- * 30 permil ≈ 0.94 N.m，小于减速器静摩擦 3.1~3.2 N.m（≈100 permil），
- * 正常情况下臂不动，位置只留 SWEEP_POS_MARGIN = 5 deg 余量。
- * 常数幅值扫频测的是 0x6071 -> 0x6078 的幅比/相位，不涉及欠驱和电流限幅。 */
-#define SWEEP_TAU_LIST      { 30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f }
-
-/* 0x6087 力矩上升斜率 [permil/s]，PT 启动时写。出厂 1000：40 Hz ±30 permil
- * 的正弦斜率峰值 = 2*pi*40*30 = 7540 permil/s，1000 会把正弦削成三角波，
- * 测到的是斜率限幅不是电流环。放 3e7（和 SWEEP_PROF_ACC 同量级）。 */
-#define SWEEP_TORQUE_SLOPE  (30000000u)
-
-/* 安全线，ISR 每拍查，越线置故障码、主循环停机：
- *   位置（PV）：速度正弦积分出来是 theta*(1 - cos)，单边摆 0 -> 2*theta -> 0
- *         （1 Hz 是 0 -> +19.1 deg -> 0，不是 +-9.55 deg）。所以每点限值 =
- *         2*theta + 5 deg 余量 = A/(pi*f) + 5 deg，Adm_SweepReset 预算进 s_sw_plim[]：
- *         1 Hz 24.1 deg、2 Hz 14.5、4 Hz 7.39、8 Hz 6.81、40 Hz 5.07。
- *         等待 / 静置 / 跑完段期望位置 = 起点，只留 SWEEP_POS_MARGIN。
- *         （第一版写死 15 deg，1 Hz 摆到 15.09 deg 就停了 —— 12-19 实测；
- *           第二版公式多乘了 2，限值变成 2 倍，已改回 A/(pi*f)）
- *   位置（PT）：臂靠静摩擦站住，期望位置不动，每点只留 SWEEP_POS_MARGIN。
- *   电流：|0x6078 - 基线| > SWEEP_CUR_MAX 且连续 SWEEP_CUR_HOLD 拍才判。
- *         单拍不算 —— 实测 1 Hz 峰 345、2 Hz 365、4 Hz 进窗 28 ms 一个 654 permil
- *         的单次脉冲（速度环起动/换向的力矩过冲），单拍即停会把 4 Hz 直接停掉。
- *         连续 20 ms 超 700 permil（约 21.5 N.m，驱动 0x6072 限 1000）才算被顶住。
- *         （12-19 第三跑：4 Hz 60 deg/s 在 j=578 处连续 10 拍 862 permil 触发，
- *           说明 4 Hz 大幅值确实顶不住，不是脉冲。） */
-#define SWEEP_POS_MARGIN    (DEG_TO_COUNT(5.0f))
-#define SWEEP_CUR_MAX       (700)
-#define SWEEP_CUR_HOLD      (10u)
-
-/* 0x6083 / 0x6084 速度爬升率：正弦斜率峰值 A*w = 3.34e6 counts/s^2（8 Hz 起各档一样），
- * 力控那个 3e6 会把 8 Hz 以上削顶，这里放到 3e7（延迟测试同款）。 */
-#define SWEEP_PROF_ACC      (30000000u)
-#endif
-
-#if (APP_JOINT_SWEEP != 0u) && (APP_JOINT_PVFC == 0u)
-#error "APP_JOINT_SWEEP 只在 PVFC=1 下编"
-#endif
-#if (APP_JOINT_SWEEP != 0u) && (APP_JOINT_LAT != 0u)
-#error "APP_JOINT_SWEEP 和 APP_JOINT_LAT 不能同时开"
-#endif
-
-/* =====================================================================
  *  四之三、jerk 限幅（Mae & Kikuuwe, JRM 2024, 36(2):483-493）
  *
  *  限的是位置指令的三阶导数，不是力矩也不是速度。上限随加速度走：
@@ -421,7 +292,6 @@
 
 float App_Joint_GetGravityTorque(int32_t pos);      /* 重力矩 tau_g(th) */
 void  App_Joint_Task(void);                         /* 周期任务，主循环调 */
-void  App_Joint_GravScan_Task(void);                /* 扫角采集，重拟合重力矩用 */
 
 void    App_Joint_Adm_Start(void);
 void    App_Joint_Adm_Stop(void);
@@ -433,29 +303,11 @@ uint8_t App_Joint_Adm_IsBusy(void);
 void  App_Joint_Adm_Key1(void);
 
 
-/* =====================================================================
- *  手拨观察（APP_JOINT_HANDPRINT = 1 时 main.c 走这条）
- *
- *  电机不使能，人手拨 L 臂，每 APP_HPRINT_MS 打一行绝对编码器位置和原始力矩。
- *  打绝对 counts 不打相对零位：s_pos0 是 PP 扫描启动那刻读的，上电位置一变
- *  角度就整体偏掉。
- *  tau_raw 不扣重力，是滤波前的原始值，认这一列；tau_filt 用来对照差多少。
- * ===================================================================== */
-
-#ifndef APP_JOINT_HANDPRINT
-#define APP_JOINT_HANDPRINT   (0u)      /* 1 = 手拨打印，0 = 正常跑导纳环 */
-#endif
-
-#define APP_HPRINT_MS         (100u)
-#define APP_HPRINT_PER_REV    (524288L)
-
 /* 机械零点 [counts]，只影响 deg_mech 显示。重力补偿走 POS_TO_RAD(0x6064)，
  * 不经过它，改这个补偿一点不变，只是历史日志的 deg_mech 会整体平移。
  * 2026-11-27 配重自由停点对称法标定，残余不确定约 +-0.6 deg；PV 复核差 +2.90 deg，
  * 刻意不改，相位误差交给 GRAV_A/B 承担。 */
 #define APP_ZERO_CNT          (219600L)
-
-void App_Joint_HandPrint_Task(void);
 
 /* 重力矩补偿参数 tau_g(th) = a*cos(th) + b*sin(th) + c，th = POS_TO_RAD(0x6064)
  * 等效写法 tau_g = R * sin(th - th0)：
