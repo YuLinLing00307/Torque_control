@@ -27,7 +27,7 @@ extern TIM_HandleTypeDef htim3;
 #define ADM_STOP_NONE      0u
 #define ADM_STOP_KEY       1u    /* 按键主动停 */
 #define ADM_STOP_TAU       2u    /* 外力矩超限 */
-#define ADM_STOP_ERR       3u    /* 位置偏差超限 */
+/* 3u 原为"位置偏差超限"，位置 ±45° 已改为只限位不停机，编号留空不重排 */
 #define ADM_STOP_FDB_LOST  4u    /* TPDO 不来帧 */
 #define ADM_STOP_STEP      5u    /* 启动流程失败 */
 #define ADM_STOP_DRV_FAULT 6u    /* 驱动器自身故障（0x6041 bit3）*/
@@ -63,7 +63,6 @@ static uint32_t s_adm_mon_t    = 0u;              /* 40 ms 主节拍 */
 static uint32_t s_adm_run_t0   = 0u;
 static uint8_t  s_adm_stop_rsn = ADM_STOP_NONE;
 static uint8_t  s_adm_tau_cnt  = 0u;              /* 外力矩连续超限计数 */
-static uint8_t  s_adm_err_cnt  = 0u;              /* 位置偏差连续超限计数 */
 static uint8_t  s_adm_mode_old = 8u;
 static uint32_t s_adm_drv_err  = 0u;              /* 0x603F */
 static uint32_t s_adm_live_t   = 0u;              /* 上次打 [SFC] 摘要的时刻 */
@@ -207,11 +206,16 @@ static void Adm_Solve100(void)
     /* SFC 式(20)：输入 tau_ext [N.m]，输出 vel_cmd [counts/s] */
     vel_cmd = App_Sfc_Step(tau_ext, ADM_DT);
 
-    /* 软限位：越过 ±ADM_POS_LIMIT_DEG 后不再往外发速度，允许往回走。
-     * 主循环看门狗连续 3 拍仍越界就停机。 */
+    /* 软限位：越过 ±ADM_POS_LIMIT_DEG 后不再往外发速度，允许往回走（只限位，不停机）。
+     * 钳位时顺手把 SFC 内部速度状态清 0：不清的话状态里还存着越界方向的
+     * 速度，位置一回到界线内，下一拍立刻又冲出去，会在限位点来回撞。 */
     pos_err = s_adm_pos_fdb - s_adm_pos_home;
-    if ((pos_err >  ADM_POS_LIMIT_CNT) && (vel_cmd > 0.0f)) vel_cmd = 0.0f;
-    if ((pos_err < -ADM_POS_LIMIT_CNT) && (vel_cmd < 0.0f)) vel_cmd = 0.0f;
+    if (((pos_err >  ADM_POS_LIMIT_CNT) && (vel_cmd > 0.0f)) ||
+        ((pos_err < -ADM_POS_LIMIT_CNT) && (vel_cmd < 0.0f)))
+    {
+        vel_cmd = 0.0f;
+        App_Sfc_Reset();
+    }
 
     if (vel_cmd >  PVFC_VEL_MAX) vel_cmd =  PVFC_VEL_MAX;
     if (vel_cmd < -PVFC_VEL_MAX) vel_cmd = -PVFC_VEL_MAX;
@@ -286,7 +290,7 @@ static void App_Joint_Adm_Step(void)
                (double)SFC_N, (double)SFC_M, (double)SFC_MU, (double)SFC_G);
         printf("[ADM] 输入死区 %.3f N.m + 零速吸住 %.3f rad/s；运行期每秒一行 [SFC]，停机回放 %u 行(4 ms/行)\r\n",
                (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
-        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms)，位置保护 +/-%.0f deg (%ld counts) x 3 拍(120 ms)\r\n",
+        printf("[ADM] 看门狗：外力矩 %.1f N.m x %u 拍(400 ms) 停机；位置软限位 +/-%.0f deg (%ld counts)，只挡向外速度、不停机\r\n",
                (double)ADM_TAU_LIMIT, (unsigned)ADM_TAU_STOP_CNT,
                (double)ADM_POS_LIMIT_DEG, (long)ADM_POS_LIMIT_CNT);
         /* 主动上传在第一帧到达前 torque 还是 0，不能拿"此刻有没有数"当判据，
@@ -524,7 +528,6 @@ static void App_Joint_Adm_Step(void)
 
         s_adm_beat      = 0u;
         s_adm_tau_cnt   = 0u;
-        s_adm_err_cnt   = 0u;
         s_adm_stop_rsn  = ADM_STOP_NONE;
         s_adm_pos_t     = uwTick;
         s_adm_mon_t     = uwTick;
@@ -716,7 +719,6 @@ void App_Joint_Adm_Stop(void)
     {
     case ADM_STOP_KEY:  printf("按键\r\n");                            break;
     case ADM_STOP_TAU:  printf("外力矩超 %.1f N.m\r\n", (double)ADM_TAU_LIMIT); break;
-    case ADM_STOP_ERR:  printf("位置超 +/-%.0f deg\r\n", (double)ADM_POS_LIMIT_DEG); break;
     case ADM_STOP_FDB_LOST: printf("位置反馈断流（TPDO 不来帧）\r\n");  break;
     case ADM_STOP_DRV_FAULT:
         printf("驱动器自身故障 0x%04lX (%s)\r\n",
@@ -771,7 +773,6 @@ uint8_t App_Joint_Adm_IsBusy(void)
 void App_Joint_Adm_Task(void)
 {
     uint32_t v = 0u;
-    int32_t  err;
     float    te;
 
     if (s_adm_step == ADM_STEP_IDLE) return;
@@ -861,24 +862,7 @@ void App_Joint_Adm_Task(void)
         return;
     }
 
-    /* ---- 看门狗 3：位置（相对启动锚点）----
-     * PV 下没有位置目标，盯住 pos_fdb 离启动点多远；连续 3 拍（120 ms）
-     * 超 ±45 deg 停机（ISR 里越界方向的速度指令已经置 0）。 */
-    err = s_adm_pos_fdb - s_adm_pos_home;
-    if ((err > ADM_POS_LIMIT_CNT) || (err < -ADM_POS_LIMIT_CNT))
-    {
-        if (s_adm_err_cnt < 200u) s_adm_err_cnt++;
-        if (s_adm_err_cnt >= 3u)
-        {
-            s_adm_stop_rsn = ADM_STOP_ERR;
-            App_Joint_Adm_Stop();
-            return;
-        }
-    }
-    else
-    {
-        s_adm_err_cnt = 0u;
-    }
+    /* 位置 ±45 deg 只做软限位（Adm_Solve100 里挡越界方向的速度），不停机。 */
 
     /* ---- 5. 运行摘要：每秒一行 ---- */
     if ((uwTick - s_adm_live_t) >= ADM_LIVE_MS)

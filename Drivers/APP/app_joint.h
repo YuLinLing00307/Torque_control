@@ -64,8 +64,8 @@
  * 仍是连续 ADM_TAU_STOP_CNT 拍才停，读数取滤波后的 torque。 */
 #define ADM_TAU_LIMIT       (20.0f)
 
-/* 位置保护：相对启动锚点的 ±45 deg（65536 counts）。
- * ISR 里越界方向的速度指令置 0；主循环连续 3 拍(120 ms)仍越界就停机。 */
+/* 位置软限位：相对启动锚点的 ±45 deg（65536 counts）。
+ * ISR 里越界方向的速度指令置 0 并复位 SFC 内部速度；反向仍允许，不停机。 */
 #define ADM_POS_LIMIT_DEG   (45.0f)
 #define ADM_POS_LIMIT_CNT   ((int32_t)(ADM_POS_LIMIT_DEG * POS_PER_REV / 360.0f))
 
