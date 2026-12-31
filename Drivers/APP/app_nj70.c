@@ -1,5 +1,6 @@
 #include "app_nj70.h"
 #include "app_joint.h"
+#include "app_link.h"
 #include "com_crc.h"
 #include <stdio.h>
 #include <math.h>
@@ -234,6 +235,10 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 	if (huart->Instance == USART2)
 	{
 		nj70_idle_evt++;
+	}
+	else if (huart->Instance == USART1)
+	{
+		App_Link_RxEvent(huart, Size);   /* 上位机 START/STOP 行 */
 	}
 }
 

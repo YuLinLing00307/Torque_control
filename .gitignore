@@ -31,3 +31,12 @@ Thumbs.db
 # Python
 __pycache__/
 *.pyc
+
+# Qt 构建产物
+Qt/**/release/
+Qt/**/debug/
+Qt/**/*.o
+Qt/**/Makefile*
+Qt/**/.qmake.stash
+Qt/**/moc_*
+Qt/**/*.exe

@@ -29,6 +29,7 @@
 #include "app_user.h"
 #include "app_nj70.h"
 #include "app_joint.h"
+#include "app_link.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -98,6 +99,7 @@ int main(void)
   MX_CAN_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+	App_Link_Init();    /* USART1：TX 环形缓冲 + DMA、RX START/STOP、遥测/尾段 */
 	Bsp_Can_Init();    
 	Dev_Joint_Init(1); 
 	Dev_NJ70_Init(rx_buffer, MAX_RX_BUFFER_SIZE);
@@ -121,6 +123,7 @@ int main(void)
 		App_NJ70_Task();
 		App_Joint_Task();
 		App_Joint_Adm_Task();        /* 状态机 + 看门狗（控制递推/发帧在 TIM3 ISR） */
+		App_Link_Task();             /* USART1 遥测帧 25 Hz / 尾段异步补发 / 命令 */
 		
     /* USER CODE END WHILE */
 

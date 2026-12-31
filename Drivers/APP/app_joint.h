@@ -101,6 +101,37 @@ void    App_Joint_Adm_StopKey(void);                /* 停机并标记原因=按键 */
 void    App_Joint_Adm_Task(void);
 uint8_t App_Joint_Adm_IsBusy(void);
 
+/* 实时快照（主循环取一次，app_link 组 25 Hz 遥测帧用） */
+typedef struct
+{
+    uint32_t t_ms;       /* HAL_GetTick() */
+    int16_t  raw_mNm;    /* torque_raw * SIGN [mN.m] */
+    int16_t  f_mNm;      /* (torque_raw - tau_grav) * SIGN [mN.m] */
+    int32_t  vel_cps;    /* 速度指令 [counts/s] */
+    int32_t  pos_cnt;    /* 相对启动锚点的位置 [counts] */
+    int16_t  cur_permil; /* 0x6078 电流实际值 [permil] */
+    uint8_t  run;        /* 1 = 正在 RUN（遥测只在 RUN 发） */
+} app_joint_snap_t;
+
+void App_Joint_GetSnap(app_joint_snap_t *s);
+
+/* 停机尾段：4 ms/行，最多 SFC_LOG_N 行；Stop() 后待发，发完调 Release 清缓存 */
+typedef struct
+{
+    uint16_t t_ms;       /* 相对启动 [ms]（u16，65.5 s 回绕由调用方展开） */
+    int16_t  raw_mNm;
+    int16_t  f_mNm;
+    int32_t  vel_cps;
+    int32_t  pos_cnt;
+    int16_t  cur_permil;
+} app_joint_tail_t;
+
+uint8_t  App_Joint_TailPending(void);   /* 1 = 停机后有未发送的尾段 */
+uint16_t App_Joint_TailCount(void);     /* 尾段行数 */
+uint8_t  App_Joint_TailRead(uint16_t i, app_joint_tail_t *o);  /* i 按时间从旧到新，0 起 */
+uint32_t App_Joint_RunT0(void);         /* 启动时刻 uwTick（尾段时间基准） */
+void     App_Joint_TailRelease(void);   /* 尾段发完，清缓存 */
+
 /* 重力矩补偿参数 tau_g(th) = a*cos(th) + b*sin(th) + c，th = POS_TO_RAD(0x6064)
  * 等效写法 tau_g = R * sin(th - th0)：
  *   R 重力矩幅值，th0 是重力矩 = 0 的绝对角。

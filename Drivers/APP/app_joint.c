@@ -66,8 +66,9 @@ static uint8_t  s_adm_tau_cnt  = 0u;              /* 外力矩连续超限计数 */
 static uint8_t  s_adm_mode_old = 8u;
 static uint32_t s_adm_drv_err  = 0u;              /* 0x603F */
 static uint32_t s_adm_live_t   = 0u;              /* 上次打 [SFC] 摘要的时刻 */
+static uint8_t  s_tail_ready    = 0u;              /* Stop() 后有尾段待异步发送 */
 
-/* ---- 波形记录（ISR 每 2 拍写一行，主循环停机一次吐出）----
+/* ---- 波形记录（ISR 每 2 拍写一行，停机后由 app_link 异步发出）----
  * 2000 行 x 4 ms = 8 s 窗口；12 B/行 -> 24 KB RAM。 */
 #define SFC_LOG_N         (2000u)
 #define SFC_LOG_EVERY     (2u)
@@ -170,7 +171,7 @@ static void Adm_PollTpdo(void)
  * ------------------------------------------------------------------- */
 /* 相对启动锚点的位置 [counts]，折回 [-半圈, +半圈)。
  * pos_fdb - home 直接相减，万一编码器过零会跳一整圈，限位就会单边失效；
- * 回放、摘要、限位、净漂移全走这个函数。 */
+ * 快照、摘要、限位、净漂移、尾段全走这个函数。 */
 static int32_t Adm_PosRel(int32_t pos)
 {
     int32_t d = pos - s_adm_pos_home;
@@ -302,7 +303,7 @@ static void App_Joint_Adm_Step(void)
         printf("[ADM] %s n=%.1f m=%.2f mu=%.1f g=%.3f  力输入=torque_raw(未滤波)\r\n",
                (SFC_LINEAR != 0) ? "L-AC(线性)" : "SFC",
                (double)SFC_N, (double)SFC_M, (double)SFC_MU, (double)SFC_G);
-        printf("[ADM] 输入死区 %.3f N.m + 零速吸住 %.3f rad/s；运行期每秒一行 [SFC]，停机回放 %u 行(4 ms/行)\r\n",
+        printf("[ADM] 输入死区 %.3f N.m + 零速吸住 %.3f rad/s；运行期每秒一行 [SFC] + 25 Hz 遥测帧，停机后二进制补发尾段 %u 行(4 ms/行)\r\n",
                (double)SFC_F_DZ, (double)SFC_V_ZERO, (unsigned)SFC_LOG_N);
         printf("[ADM] 打印口径：raw=补偿前且滤波前(torque_raw)*SIGN，grav=重力模型*SIGN，f=raw-grav=SFC 输入；SIGN=%+.0f\r\n",
                (double)ADM_TAU_SIGN);
@@ -591,55 +592,12 @@ static void App_Joint_Adm_Step(void)
  *  六、对外接口与停机
  * ===================================================================== */
 
-/* 停机后把波形缓存一次吐出来（主循环上下文，ISR 已停） */
-static void Adm_SfcDump(void)
-{
-    uint16_t i, n = s_sfc_log_n, start;
-    uint32_t tadd = 0u, tprev = 0u, tabs, t0 = 0u;
-
-    if (n == 0u)
-    {
-        printf("[SFC] 波形缓存是空的（没进 RUN？）\r\n");
-        return;
-    }
-
-    start = (s_sfc_log_n < (uint16_t)SFC_LOG_N) ? 0u : s_sfc_log_w;
-    printf("\r\n[SFC] ---- 波形回放 %u 行，4 ms 一行 ----\r\n", (unsigned)n);
-    printf("[SFC]   t_ms     raw       f      vel      pos    I\r\n");
-
-    for (i = 0u; i < n; i++)
-    {
-        uint16_t idx = (uint16_t)(((uint32_t)start + (uint32_t)i) % (uint32_t)SFC_LOG_N);
-
-        tabs = (uint32_t)s_sfc_log[idx].t_ms + tadd;
-        if ((i > 0u) && (tabs < tprev))        /* uint16 回绕（运行超过 65 s） */
-        {
-            tadd += 65536u;
-            tabs += 65536u;
-        }
-        if (i == 0u) t0 = tabs;
-        tprev = tabs;
-
-        printf("[SFC] %6lu %+7.3f %+7.3f %8d %8d %4d\r\n",
-               (unsigned long)(tabs - t0),
-               (double)((float)s_sfc_log[idx].raw_mNm / 1000.0f),
-               (double)((float)s_sfc_log[idx].f_mNm / 1000.0f),
-               (int)((int16_t)s_sfc_log[idx].vel4 * 4),
-               (int)((int16_t)s_sfc_log[idx].pos4 * 4),
-               (int)s_sfc_log[idx].cur);
-    }
-
-    s_sfc_log_n   = 0u;
-    s_sfc_log_w   = 0u;
-    s_sfc_log_div = 0u;
-    s_sfc_log_t   = 0u;
-}
-
 void App_Joint_Adm_Start(void)
 {
     if (s_adm_step != ADM_STEP_IDLE) return;
 
     s_adm_stop_rsn = ADM_STOP_NONE;
+    s_tail_ready   = 0u;            /* 新一轮启动，丢掉上次没发完的尾段 */
     s_adm_step_t   = uwTick;
     s_adm_step     = 1u;
 
@@ -760,10 +718,9 @@ void App_Joint_Adm_Stop(void)
         App_NJ70_ComReport();   /* RS485 通信健康度：坏帧率 */
     }
 
-    if (was_run != 0u)
-    {
-        Adm_SfcDump();          /* 放在摘要之后，先看结论再等波形 */
-    }
+    /* 尾段缓存不在这里同步回放（2000 行文本会卡住主循环），
+     * 置标志交给 app_link.c 停机后异步发 24 B 尾段帧。 */
+    s_tail_ready = ((was_run != 0u) && (s_sfc_log_n != 0u)) ? 1u : 0u;
 
     (void)Dev_Joint_SdoPoll(&v);
     s_adm_step     = ADM_STEP_IDLE;
@@ -909,7 +866,78 @@ float App_Joint_GetGravityTorque(int32_t pos)
 }
 
 /* =====================================================================
- *  九、模块入口（main 主循环调用）
+ *  九、实时快照与停机尾段（app_link.c 消费，主循环上下文调用）
+ * ===================================================================== */
+
+static int16_t Adm_ClampI16(float x)
+{
+    if (x > 32767.0f)  return (int16_t)32767;
+    if (x < -32768.0f) return (int16_t)-32768;
+    return (int16_t)x;
+}
+
+/* 一次拷出遥测帧要的 6 个量 + 是否在 RUN（口径与 [SFC] 摘要一致） */
+void App_Joint_GetSnap(app_joint_snap_t *s)
+{
+    float f;
+
+    if (s == NULL) return;
+
+    s->t_ms       = HAL_GetTick();
+    s->raw_mNm    = Adm_ClampI16(torque_raw * ADM_TAU_SIGN * 1000.0f);
+    f             = (torque_raw - s_adm_tau_grav) * ADM_TAU_SIGN;
+    s->f_mNm      = Adm_ClampI16(f * 1000.0f);
+    s->vel_cps    = (int32_t)s_pvfc_vel;
+    s->pos_cnt    = Adm_PosRel(s_adm_pos_fdb);
+    s->cur_permil = (int16_t)Dev_Joint_TpdoGetCur();
+    s->run        = ((s_adm_step == ADM_STEP_RUN) && (s_adm_run != 0u)) ? 1u : 0u;
+}
+
+uint8_t App_Joint_TailPending(void)
+{
+    return s_tail_ready;
+}
+
+uint16_t App_Joint_TailCount(void)
+{
+    return s_sfc_log_n;
+}
+
+uint32_t App_Joint_RunT0(void)
+{
+    return s_adm_run_t0;
+}
+
+/* 第 i 行（i 从 0 = 最旧 开始，按时间顺序）；停机后 ISR 已不再写缓存 */
+uint8_t App_Joint_TailRead(uint16_t i, app_joint_tail_t *o)
+{
+    uint16_t n = s_sfc_log_n;
+    uint16_t start, idx;
+
+    if ((o == NULL) || (i >= n)) return 0u;
+    start = (n < (uint16_t)SFC_LOG_N) ? 0u : s_sfc_log_w;
+    idx   = (uint16_t)(((uint32_t)start + (uint32_t)i) % (uint32_t)SFC_LOG_N);
+
+    o->t_ms       = s_sfc_log[idx].t_ms;
+    o->raw_mNm    = s_sfc_log[idx].raw_mNm;
+    o->f_mNm      = s_sfc_log[idx].f_mNm;
+    o->vel_cps    = (int32_t)((int16_t)s_sfc_log[idx].vel4 * 4);
+    o->pos_cnt    = (int32_t)((int16_t)s_sfc_log[idx].pos4 * 4);
+    o->cur_permil = s_sfc_log[idx].cur;
+    return 1u;
+}
+
+void App_Joint_TailRelease(void)
+{
+    s_tail_ready  = 0u;
+    s_sfc_log_n   = 0u;
+    s_sfc_log_w   = 0u;
+    s_sfc_log_div = 0u;
+    s_sfc_log_t   = 0u;
+}
+
+/* =====================================================================
+ *  十、模块入口（main 主循环调用）
  * ===================================================================== */
 
 /* 周期任务：目前只做 SDO 超时检测（Dev_Joint_Task） */

@@ -423,6 +423,16 @@
               <FileType>5</FileType>
               <FilePath>..\Drivers\APP\app_sfc.h</FilePath>
             </File>
+            <File>
+              <FileName>app_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Drivers\APP\app_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_link.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Drivers\APP\app_link.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
